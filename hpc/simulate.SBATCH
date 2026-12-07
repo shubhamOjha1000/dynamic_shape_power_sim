@@ -20,6 +20,6 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}" MKL_NUM_THREADS="${SLURM_CPUS
 
 "$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
   source /ext3/env.sh
-  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
   cd "$REPO_DIR"
   exec python -u "hpc/${MODEL}_run.py" simulate --run-dir "$RUN_DIR" --art-dir "$ART_DIR"'

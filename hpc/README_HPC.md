@@ -17,7 +17,7 @@ Nothing here has been run yet. Expect to fix small things on the first pass.
 |---|---|
 | `run.sh` | submits everything: `stage`, `smoke`, `gpt2`, `qwen3`, `simulate RUN_DIR` |
 | `config.sh` | paths and knobs (all under `/scratch/$USER/powersim`; each can be overridden) |
-| `stage.SBATCH`, `stage.py`, `setup_env.sh` | one-time setup on a CPU node: Python overlay, EnergAIzer and its tables, model weights, unit tests |
+| `stage.SBATCH`, `stage.py`, `setup_env.sh`, `check_env.py` | one-time setup on a CPU node: missing packages added to the overlay, EnergAIzer and its tables, model weights, unit tests |
 | `smoke.SBATCH`, `smoke.py` | a few minutes on an A100 that checks everything the real runs need |
 | `measure.SBATCH`, `simulate.SBATCH` | the two halves of a run |
 | `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps |
@@ -32,10 +32,15 @@ cd ~/Desktop/AI_DC/Making_my_own_power_trace_sim/My_Code
 git add hpc && git commit -m "Torch sbatch jobs for the A100 validation" && git push origin extra-kernels
 ```
 
-**1 · On the Torch login node:** get the code and stage everything. This takes 30–60 minutes and includes 29.5 GB of Qwen3 weights.
+**1 · On the Torch login node** (a `torch-login-*` prompt; never submit from inside a compute-node session): get the code and stage everything. This takes up to an hour if the 29.5 GB of Qwen3 weights are not in `/scratch/$USER/hf_cache` yet.
+
+The stage job does three things:
+- It adds what EnergAIzer and the simulator need to the existing overlay, `/scratch/$USER/power/power.ext3`, and keeps the overlay's own torch. This uses `--fakeroot`, so no other job may have the overlay open while it runs.
+- It downloads EnergAIzer's tables and the model weights.
+- It runs the unit tests.
 
 ```bash
-export SBATCH_ACCOUNT=<your account>          # needed in every new login session
+export SBATCH_ACCOUNT=<your account>          # every new login session; my_slurm_accounts lists them
 mkdir -p /scratch/$USER/powersim && cd /scratch/$USER/powersim
 git clone -b extra-kernels https://github.com/shubhamOjha1000/dynamic_shape_power_sim.git
 cd dynamic_shape_power_sim
@@ -43,6 +48,8 @@ bash hpc/run.sh stage
 ```
 
 The log ends with `STAGE DONE`. To stage only GPT-2 first, run `STAGE_MODELS=gpt2 bash hpc/run.sh stage`.
+
+GPU jobs ask for `--gres=gpu:1 --constraint=a100` with no partition, and land on `a100_tandon` (`ga*` nodes). Every job sets `HF_HOME=/scratch/$USER/hf_cache`, whatever the login shell has.
 
 **2 · Smoke test on an A100** (about 5 minutes):
 
@@ -83,10 +90,10 @@ This writes `qwen3_sim_vs_real.zip` in its own run folder.
 |---|---|---|---|
 | card | A100-SXM4-40GB (1.55 TB/s) | A100-SXM4-80GB (~2.0 TB/s, memory clock 1593) | memory-bound kernels run faster, so Torch results are a **new baseline**, not a rerun of Colab's |
 | clock lock | `nvidia-smi -lgc 900,900` | Slurm `srun --gpu-freq=900,memory=1593` (Torch refuses `-lgc`) | holds 900 MHz under load; the job **stops** if it does not (`NO_CLOCK_CHECK=1` overrides) |
-| idle clock | stays at 900 MHz | drops to 210 MHz | the idle floor measured at the start is at 210 MHz, below the idle power of a card sitting at 900 MHz. The measure log prints `idle while still at 900 MHz` from 10 s of samples after a load, and `clock_after_load.csv` keeps them. For GPT-2, whose power above idle is only 3–4 W, this difference matters |
+| idle clock | stays at 900 MHz | 900 MHz (~80 W) while a CUDA context is live; 210 MHz (~64 W) with none | the runs keep a context open, so the start idle floor is measured with one too. Its clock is logged and saved as `idle_mhz` in `settings.csv`; a NOTE is printed if it is not 900. `clock_after_load.csv` holds 10 s of samples after a load. With GPT-2's 3–4 W above idle, a floor from the wrong state would swamp the result |
 | GPU picked by NVML | index 0 | matched to the job's GPU by UUID | on a shared node, index 0 can be someone else's card |
 | Qwen3 KV pool | 60% of ~10 GB free | 60% of ~50 GB free | these conditions need under 22k tokens of KV, so nothing is preempted either way |
-| software | Python 3.13, torch 2.11, transformers 4.57.6 | Python 3.12, torch 2.11.* (`TORCH_SPEC`), transformers 4.57.6 | recorded in `env_measure.json` |
+| software | Python 3.13, torch 2.11, transformers 4.57.6 | Python 3.12, torch 2.15 (cu132), transformers 4.57.6 (the `power.ext3` overlay) | transformers matches. A newer torch may launch slightly different kernels, so check `kcount.csv` (GPT-2) and `opcheck.csv` (Qwen3) before trusting the energy numbers. Versions are recorded in `env_measure.json` |
 | GPT-2 `pass_check.csv` reference | measured on Colab's card | the same Colab numbers | compare its trend, not its percentages |
 
 ## When something fails
@@ -94,8 +101,8 @@ This writes `qwen3_sim_vs_real.zip` in its own run folder.
 | symptom | what to do |
 |---|---|
 | `STOP: the SM clock under load is ... not 900 MHz` | Check the `GpuFreq=` line near the top of the log. If it is missing, Slurm ignored `--gpu-freq`; ask NYU HPC. On a 40 GB card, use `GPU_FREQ=900,memory=1215`. |
-| job cancelled for low GPU use | This is Torch's automatic cancel of `ga*` nodes below 50%. Rerun with `CONDITIONS=light` and so on, one at a time, and ask hpc@nyu.edu for an exemption for power-measurement jobs. |
-| `could not load gpt2 from the local cache` | Staging did not finish, or `HF_HOME` differs between the stage job and this job. Compare `HF_HOME` in both logs. |
-| sbatch rejects `--gres=gpu:a100:1` | Use `GPU_GRES=gpu:1 EXTRA_SBATCH_ARGS="--constraint=a100" bash hpc/run.sh ...` |
+| job cancelled for low GPU use | This is Torch's automatic cancel of `ga*` nodes below 50%. `measure.pkl` is saved after every condition, so run `bash hpc/run.sh simulate <run_dir>` to compare the conditions that finished. Then run the rest one at a time, e.g. `CONDITIONS=spiky bash hpc/run.sh gpt2`. Never add dummy GPU load to stay above the threshold: it corrupts the power data. An exemption has been requested from hpc@nyu.edu. |
+| `could not load gpt2 from the local cache` | Staging did not finish. Check that the stage log shows `HF_HOME /scratch/<you>/hf_cache`. |
+| stage: `still missing after pip` or a `--fakeroot` error | Some other job had `power.ext3` open. Wait until `squeue -u $USER` is empty, then rerun stage. |
 | simulate job stays `PENDING (DependencyNeverSatisfied)` | The measure job failed. Read its log. `--kill-on-invalid-dep` should cancel the simulate job on its own. |
 | `COULD NOT SAVE measure.pkl` | The raw NVML samples and steps are in `RUN_DIR/rescue/`. Send the traceback. |

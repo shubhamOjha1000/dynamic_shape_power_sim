@@ -1,10 +1,13 @@
 #!/bin/bash
-# Build the Python environment for the power-trace jobs inside a Singularity overlay
-# ($OVERLAY, mounted at /ext3). stage.SBATCH runs this when the overlay does not exist yet.
+# The Python environment for the power-trace jobs, in a Singularity overlay ($OVERLAY,
+# mounted at /ext3). Run by stage.SBATCH on a CPU compute node (not the login node).
 #
-#   python 3.12, torch $TORCH_SPEC, transformers $TRANSFORMERS_SPEC (the version the extra
-#   kernel lists were matched to on Colab), nvidia-ml-py, EnergAIzer's dependencies.
+#   overlay exists  -> add only the packages it is missing (hpc/check_env.py lists them);
+#                      its torch is kept
+#   no overlay      -> build a new one: python 3.12, $TORCH_SPEC, transformers 4.57.6, ...
 #
+# Writing to an overlay on Torch needs --fakeroot, and nothing else may have the overlay
+# open at the time: do not run this while a measure/simulate/smoke job is running.
 # An existing overlay is never deleted: REBUILD_ENV=1 renames it to *.old.<time> first.
 # Written by hand and not run before its first use on Torch.
 set -euo pipefail
@@ -13,14 +16,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/config.sh"
 
 : "${PYTHON_VERSION:=3.12}"
-: "${TORCH_SPEC:=torch==2.11.*}"               # Colab had torch 2.11 when the extras were matched
+: "${TORCH_SPEC:=torch==2.11.*}"               # only for a new overlay (Colab had torch 2.11)
 : "${TRANSFORMERS_SPEC:=transformers==4.57.6}"
 : "${OVERLAY_SIZE_MB:=15360}"
 MINIFORGE="$POWERSIM_ROOT/Miniforge3-Linux-x86_64.sh"
+export TMPDIR="$POWERSIM_ROOT/tmp"; mkdir -p "$TMPDIR"
 
-# ---------------------------------------------------------------- inside the container
+# ---------------------------------------------------------------- inside: build a new env
 if [ "${1:-}" = "--inside" ]; then
-  export TMPDIR="$POWERSIM_ROOT/tmp"; mkdir -p "$TMPDIR"
   if [ ! -x /ext3/miniforge3/bin/conda ]; then
     bash "$MINIFORGE" -b -p /ext3/miniforge3
   fi
@@ -37,25 +40,18 @@ EOF
   python -m pip install --no-cache-dir --upgrade pip
   if ! python -m pip install --no-cache-dir "$TORCH_SPEC"; then
     echo "!!! could not install $TORCH_SPEC; installing the newest torch instead."
-    echo "!!! Kernel counts may differ from Colab's; the version is recorded in every run."
     python -m pip install --no-cache-dir torch
   fi
   python -m pip install --no-cache-dir "$TRANSFORMERS_SPEC" accelerate huggingface_hub \
       safetensors nvidia-ml-py numpy pandas matplotlib scipy scikit-learn cvxpy opt-einsum \
       pyyaml tqdm gdown pytest
-  python - <<'EOF'
-import torch, transformers, pynvml, cvxpy
-print(f'torch {torch.__version__} (CUDA {torch.version.cuda}) | transformers '
-      f'{transformers.__version__} | cvxpy {cvxpy.__version__}')
-EOF
-  echo "environment ready in the overlay"
+  echo "new environment ready in the overlay"
   exit 0
 fi
 
 # ---------------------------------------------------------------- on the host
 [ -n "$SING" ] || { echo "neither singularity nor apptainer found on $(hostname)"; exit 1; }
 [ -f "$SIF" ] || { echo "image not found: $SIF (set SIF=... to another .sif)"; exit 1; }
-mkdir -p "$POWERSIM_ROOT"
 
 if [ -f "$OVERLAY" ] && [ "${REBUILD_ENV:-0}" = 1 ]; then
   old="$OVERLAY.old.$(date +%Y%m%d_%H%M%S)"
@@ -63,30 +59,46 @@ if [ -f "$OVERLAY" ] && [ "${REBUILD_ENV:-0}" = 1 ]; then
   mv "$OVERLAY" "$old"
 fi
 
-if [ ! -f "$OVERLAY" ]; then
-  made=0
-  for tpl in ${OVERLAY_TEMPLATE:-} \
-             /share/apps/overlay-fs-ext3/overlay-15GB-500K.ext3.gz \
-             /scratch/work/public/overlay-fs-ext3/overlay-15GB-500K.ext3.gz; do
-    if [ -n "$tpl" ] && [ -f "$tpl" ]; then
-      echo "overlay from template $tpl"
-      case "$tpl" in
-        *.gz) gunzip -c "$tpl" > "$OVERLAY" ;;
-        *)    cp "$tpl" "$OVERLAY" ;;
-      esac
-      made=1; break
-    fi
-  done
-  if [ "$made" = 0 ]; then
-    echo "no overlay template found; creating a ${OVERLAY_SIZE_MB} MB overlay with $SING"
-    "$SING" overlay create --size "$OVERLAY_SIZE_MB" "$OVERLAY"
+if [ -f "$OVERLAY" ]; then
+  echo "environment: $OVERLAY exists; checking what it is missing"
+  missing=$("$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c \
+            'source /ext3/env.sh; export PYTHONNOUSERSITE=1; python "$REPO_DIR/hpc/check_env.py"')
+  if [ -z "$missing" ]; then
+    echo "environment: nothing missing"
+    exit 0
   fi
+  echo "environment: installing $missing (torch is kept)"
+  "$SING" exec --fakeroot --overlay "$OVERLAY:rw" "$SIF" /bin/bash -c \
+      "source /ext3/env.sh; export PYTHONNOUSERSITE=1 TMPDIR='$TMPDIR'; python -m pip install --no-cache-dir $missing"
+  left=$("$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c \
+         'source /ext3/env.sh; export PYTHONNOUSERSITE=1; python "$REPO_DIR/hpc/check_env.py"')
+  [ -z "$left" ] || { echo "still missing after pip: $left"; exit 1; }
+  echo "environment: complete"
+  exit 0
 fi
 
+# no overlay: build one
+mkdir -p "$(dirname "$OVERLAY")"
+made=0
+for tpl in ${OVERLAY_TEMPLATE:-} \
+           /share/apps/overlay-fs-ext3/overlay-15GB-500K.ext3.gz \
+           /scratch/work/public/overlay-fs-ext3/overlay-15GB-500K.ext3.gz; do
+  if [ -n "$tpl" ] && [ -f "$tpl" ]; then
+    echo "overlay from template $tpl"
+    case "$tpl" in
+      *.gz) gunzip -c "$tpl" > "$OVERLAY" ;;
+      *)    cp "$tpl" "$OVERLAY" ;;
+    esac
+    made=1; break
+  fi
+done
+if [ "$made" = 0 ]; then
+  echo "no overlay template found; creating a ${OVERLAY_SIZE_MB} MB overlay with $SING"
+  "$SING" overlay create --size "$OVERLAY_SIZE_MB" "$OVERLAY"
+fi
 if [ ! -f "$MINIFORGE" ]; then
   url=https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
   if command -v curl >/dev/null; then curl -fsSL -o "$MINIFORGE" "$url"
   else wget -q -O "$MINIFORGE" "$url"; fi
 fi
-
-"$SING" exec --overlay "$OVERLAY:rw" "$SIF" /bin/bash "$HERE/setup_env.sh" --inside
+"$SING" exec --fakeroot --overlay "$OVERLAY:rw" "$SIF" /bin/bash "$HERE/setup_env.sh" --inside

@@ -214,6 +214,20 @@ def save_measurements(run_dir, payload):
     return path
 
 
+def completed_conditions(m):
+    """The conditions measure.pkl has real runs for, in RUN order. A cancelled measure
+    job leaves only some; the simulate step then compares those and says what is missing."""
+    planned = m['settings']['RUN']
+    done = [n for n in planned if (m.get('real_runs') or {}).get(n)]
+    missing = [n for n in planned if n not in done]
+    if missing:
+        print(f"NOTE: no real runs for {', '.join(missing)} (the measure job stopped early); "
+              f"comparing {', '.join(done) or 'nothing'}")
+    if not done:
+        raise SystemExit('measure.pkl has no real runs: read the measure log')
+    return done
+
+
 def load_measurements(run_dir):
     path = os.path.join(run_dir, MEASURE_FILE)
     if not os.path.isfile(path):
@@ -329,23 +343,36 @@ class NvmlSampler:
 
 def idle_and_clock(nvml, target_mhz, require=True, idle_s=30.0, decay_s=10.0):
     """Section 2 of the notebooks: this card's idle floor, and whether the clock holds
-    under load. New on Torch: `decay_s` of samples after the load stops, because under
-    Slurm --gpu-freq an idle A100 drops to 210 MHz, where Colab's -lgc kept it at 900;
-    warm_idle_w is the board power while still at the target clock with no work.
+    under load.
 
-    Returns a dict: idle_w, load_mhz, warm_idle_w, idle_df, load_df, decay_df."""
+    On Torch (Slurm --gpu-freq, no -lgc) an idle A100 with NO CUDA context drops to
+    210 MHz (~64 W); with a live context after some work it stays at the set clock
+    (~80 W). The real runs hold a context the whole time, so the idle floor is measured
+    with a live context too, and its clock is recorded (idle_mhz). `decay_s` of samples
+    after the load stops show the same thing from the other side; warm_idle_w is the
+    board power at the target clock with no work.
+
+    Returns a dict: idle_w, idle_mhz, load_mhz, warm_idle_w, idle_df, load_df, decay_df."""
     import torch
     banner('Idle floor and clock check')
     print(f'card           : {nvml.card}  {nvml.uuid}  ({nvml.how})')
     print('energy counter :', 'yes' if nvml.have_energy else
           'NOT SUPPORTED -- energy comes from integrating power')
+    w = torch.ones(1024, 1024, device='cuda')          # a live CUDA context, as in the runs
+    (w @ w).sum().item()
+    del w
+    torch.cuda.synchronize()
     time.sleep(2)
     smp = NvmlSampler(nvml, 0.02).start()
     time.sleep(idle_s)
     idle_df = smp.stop()
     idle_w = float(idle_df.power_w.median())
+    idle_mhz = float(idle_df.sm_mhz.median())
     print(f'idle           : {idle_w:.2f} W median over {idle_s:.0f} s, SM clock '
-          f'{idle_df.sm_mhz.median():.0f} MHz')
+          f'{idle_mhz:.0f} MHz (CUDA context live)')
+    if abs(idle_mhz - target_mhz) > 15:
+        print(f'NOTE: idle clock {idle_mhz:.0f} MHz, not {target_mhz}: this idle floor is from a '
+              'different power state than the runs; trust idle_w_in_run over idle_w_start.')
     print(f'EnergAIzer tables (A100-PCIe, 900 MHz): {LUT_IDLE_PCIE_W} W, difference '
           f'{idle_w - LUT_IDLE_PCIE_W:+.2f} W')
 
@@ -390,7 +417,7 @@ def idle_and_clock(nvml, target_mhz, require=True, idle_s=30.0, decay_s=10.0):
     else:
         print(f'CLOCK OK: {target_mhz} MHz under load')
     sys.stdout.flush()
-    return dict(idle_w=idle_w, load_mhz=load_mhz, warm_idle_w=warm_idle_w,
+    return dict(idle_w=idle_w, idle_mhz=idle_mhz, load_mhz=load_mhz, warm_idle_w=warm_idle_w,
                 idle_df=idle_df, load_df=load_df, decay_df=decay_df)
 
 
@@ -651,7 +678,9 @@ def run_real(requests, sched_cfg, executor, model_config, nvml, max_run_s,
 
 
 def real_runs(run_names, repeats, make_traffic_fn, sched_for, executor_cls, model_config,
-              nvml, max_run_s, target_mhz):
+              nvml, max_run_s, target_mhz, checkpoint=None):
+    """Every condition, `repeats` times. checkpoint(results_so_far) is called after each
+    run, so a job Torch cancels part way keeps the runs it finished."""
     out = {}
     for name in run_names:
         out[name] = []
@@ -660,6 +689,8 @@ def real_runs(run_names, repeats, make_traffic_fn, sched_for, executor_cls, mode
             run = run_real(make_traffic_fn(name), sched_for(name), executor_cls(), model_config,
                            nvml, max_run_s)
             out[name].append(run)
+            if checkpoint is not None:
+                checkpoint(out)
             nv, wall = run['nvml'], run['work_end_s']
             during = nv[(nv.t_work_s >= 0) & (nv.t_work_s <= wall)]
             status = 'TRUNCATED at MAX_RUN_S' if run['truncated'] else 'complete'

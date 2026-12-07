@@ -26,6 +26,6 @@ if [ -n "${CONDITIONS:-}" ]; then ARGS+=(--conditions "$CONDITIONS"); fi
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" --gpu-freq="${GPU_FREQ},verbose" \
   "$SING" exec --nv --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
     source /ext3/env.sh
-    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
     cd "$REPO_DIR"
     exec python -u "hpc/${MODEL}_run.py" "$@"' _ "${ARGS[@]}"

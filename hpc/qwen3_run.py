@@ -208,9 +208,13 @@ def measure(args):
     make_traffic, sched_for = traffic_fns(settings, SHAPE, KV_BLOCKS)
     for name in settings['RUN']:
         print(f"{name:15s} token budget per step: {sched_for(name).chunk_size:,}")
+    def checkpoint(done_so_far):                           # after every run: a cancel keeps them
+        payload['real_runs'] = done_so_far
+        pc.save_measurements(args.run_dir, payload)
+
     payload['real_runs'] = pc.real_runs(settings['RUN'], settings['REPEATS'], make_traffic,
                                         sched_for, Executor, MC, nvml, settings['MAX_RUN_S'],
-                                        settings['TARGET_MHZ'])
+                                        settings['TARGET_MHZ'], checkpoint=checkpoint)
     pc.save_measurements(args.run_dir, payload)
     pc.banner('MEASURE DONE -- the simulate job takes it from here')
 
@@ -221,9 +225,7 @@ def simulate(args):
     pc.enter_repo()
     m = pc.load_measurements(args.run_dir)
     settings = m['settings']
-    if not m.get('real_runs'):
-        raise SystemExit('measure.pkl has no real runs: the measure job stopped part way '
-                         '(read its log)')
+    RUN = pc.completed_conditions(m)
     env = pc.record_environment(args.run_dir, 'simulate')
     pc.run_unit_tests(['tests/test_llama.py', 'tests/test_extras.py'])
 
@@ -235,7 +237,6 @@ def simulate(args):
     SHAPE = m['shape']
     MC = SHAPE.model_config()
     IDLE_W = m['clock']['idle_w']
-    RUN = settings['RUN']
 
     # ---- section 4: EnergAIzer, and the Qwen3 templates
     pc.banner('EnergAIzer, and the Qwen3 templates')
@@ -366,7 +367,8 @@ def simulate(args):
         'gpu_uuid': m['uuid'], 'host': m['host'], 'measure_job': m['job_id'],
         'simulate_job': env['slurm_job_id'], 'torch': m['env'].get('torch'),
         'transformers': m['env'].get('transformers'), 'kv_blocks': m['kv_blocks'],
-        'idle_w': IDLE_W, 'idle_w_at_target_clock': clk['warm_idle_w'],
+        'idle_w': IDLE_W, 'idle_mhz': clk.get('idle_mhz'),
+        'idle_w_at_target_clock': clk['warm_idle_w'],
         'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S']}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
               'qwen3_sim_vs_real.zip')

@@ -163,15 +163,20 @@ def measure(args):
     make_traffic, sched_for = traffic_fns(settings)
     for name in settings['RUN']:
         print(f"{name:15s} token budget per step: {sched_for(name).chunk_size:,}")
-    REAL_RUNS = pc.real_runs(settings['RUN'], settings['REPEATS'], make_traffic, sched_for,
-                             Executor, ModelConfig(), nvml, settings['MAX_RUN_S'],
-                             settings['TARGET_MHZ'])
-
     payload = dict(model='gpt2', settings=settings, card=nvml.card, uuid=nvml.uuid,
                    have_energy=nvml.have_energy, host=env['host'], job_id=env['slurm_job_id'],
                    env=env, gpu_freq=os.environ.get('GPU_FREQ'), clock=clk,
-                   kcount=KCOUNT, knames=KNAMES, real_runs=REAL_RUNS, bench=pd.DataFrame())
-    pc.save_measurements(args.run_dir, payload)            # checkpoint: the runs are safe now
+                   kcount=KCOUNT, knames=KNAMES, real_runs={}, bench=pd.DataFrame())
+
+    def checkpoint(done_so_far):                           # after every run: a cancel keeps them
+        payload['real_runs'] = done_so_far
+        pc.save_measurements(args.run_dir, payload)
+
+    payload['real_runs'] = pc.real_runs(settings['RUN'], settings['REPEATS'], make_traffic,
+                                        sched_for, Executor, ModelConfig(), nvml,
+                                        settings['MAX_RUN_S'], settings['TARGET_MHZ'],
+                                        checkpoint=checkpoint)
+    pc.save_measurements(args.run_dir, payload)
 
     # ---- section 6b: time the LM head and the mask kernels on this card (raw numbers;
     # EnergAIzer's stand-ins are added by the simulate step)
@@ -237,7 +242,7 @@ def simulate(args):
     rw = ShapeRewriter.from_dir('templates/gpt2')
     bucketing = pc.Bucketing(settings['BUCKET'])
     make_traffic, sched_for = traffic_fns(settings)
-    RUN = settings['RUN']
+    RUN = pc.completed_conditions(m)
     TRAFFIC = pd.DataFrame({name: traffic_summary(make_traffic(name)) for name in RUN})
     pc.show(TRAFFIC, 'traffic', digits=2)
 
@@ -332,7 +337,8 @@ def simulate(args):
         'gpu_freq': m.get('gpu_freq'), 'card': m['card'], 'gpu_uuid': m['uuid'],
         'host': m['host'], 'measure_job': m['job_id'], 'simulate_job': env['slurm_job_id'],
         'torch': m['env'].get('torch'), 'transformers': m['env'].get('transformers'),
-        'idle_w': IDLE_W, 'idle_w_at_target_clock': clk['warm_idle_w'],
+        'idle_w': IDLE_W, 'idle_mhz': clk.get('idle_mhz'),
+        'idle_w_at_target_clock': clk['warm_idle_w'],
         'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S']}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
               'sim_vs_real.zip')

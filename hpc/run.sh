@@ -10,8 +10,9 @@
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
-#   EXTRA_SBATCH_ARGS="--constraint=a100"   extra sbatch options for the GPU jobs
-#   MEAS_TIME / SIM_TIME    time limits (defaults below)
+#   GPU_GRES / EXTRA_SBATCH_ARGS   GPU request (default --gres=gpu:1 --constraint=a100)
+#   MEAS_TIME / SIM_TIME    time limits (defaults below; GPU jobs kept short on purpose)
+# Submit from a torch-login prompt, never from inside a compute-node session.
 # Written by hand and not run before its first use on Torch.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,7 +21,10 @@ source "$HERE/config.sh"
 
 what="${1:-}"
 case "$what" in stage|smoke|gpt2|qwen3|simulate) ;; *)
-  sed -n '2,15p' "$0"; exit 1 ;;
+  sed -n '2,17p' "$0"; exit 1 ;;
+esac
+case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
+  echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
 esac
 
 if [ -z "${SBATCH_ACCOUNT:-}" ]; then
@@ -58,8 +62,8 @@ smoke)
 
 gpt2|qwen3)
   MODEL="$what"
-  if [ "$MODEL" = gpt2 ]; then meas_t="${MEAS_TIME:-00:45:00}"; sim_t="${SIM_TIME:-02:00:00}"
-  else                         meas_t="${MEAS_TIME:-01:00:00}"; sim_t="${SIM_TIME:-04:00:00}"; fi
+  if [ "$MODEL" = gpt2 ]; then meas_t="${MEAS_TIME:-00:30:00}"; sim_t="${SIM_TIME:-02:00:00}"
+  else                         meas_t="${MEAS_TIME:-00:45:00}"; sim_t="${SIM_TIME:-04:00:00}"; fi
   RUN_DIR="$RUNS_DIR/${MODEL}_$stamp"; mkdir -p "$RUN_DIR"
   exports="ALL,REPO_DIR=$REPO_DIR,MODEL=$MODEL,RUN_DIR=$RUN_DIR"
   # shellcheck disable=SC2086

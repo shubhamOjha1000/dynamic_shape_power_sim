@@ -19,12 +19,9 @@ for url in https://github.com https://huggingface.co https://pypi.org; do
   echo "internet: $url -> ${code:-none}"
 done
 
-# 1. the Python environment
-if [ ! -f "$OVERLAY" ] || [ "${REBUILD_ENV:-0}" = 1 ]; then
-  bash "$REPO_DIR/hpc/setup_env.sh"
-else
-  echo "environment: using the existing $OVERLAY (REBUILD_ENV=1 to rebuild)"
-fi
+# 1. the Python environment: adds the missing packages to $OVERLAY (needs it closed:
+#    no other power-trace job may be running), or builds a new overlay if there is none
+bash "$REPO_DIR/hpc/setup_env.sh"
 
 # 2. EnergAIzer's code (its tables come in step 3)
 if [ ! -d "$ART_DIR" ]; then
@@ -34,6 +31,6 @@ fi
 # 3. tables, weights, unit tests, offline check
 "$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
   source /ext3/env.sh
-  export PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+  export PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
   cd "$REPO_DIR"
   exec python -u hpc/stage.py --art-dir "$ART_DIR" --models "${STAGE_MODELS:-gpt2,Qwen/Qwen3-14B}"'
