@@ -24,4 +24,5 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}" MKL_NUM_THREADS="${SLURM_CPUS
   export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
   cd "$REPO_DIR"
   exec python -u hpc/energy_fit.py --bench-dir "$BENCH_DIR" --out "$FIT_DIR" \
-       --cal-dir "${CAL_DIR:-}" --art-dir "$ART_DIR" --runs-dir "$RUNS_DIR" "$@"' _ "$@"
+       --cal-dir "${CAL_DIR:-}" --art-dir "$ART_DIR" --runs-dir "$RUNS_DIR" \
+       --prefix "${FIT_PREFIX:-energy}" "$@"' _ "$@"

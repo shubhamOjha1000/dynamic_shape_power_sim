@@ -21,4 +21,4 @@ echo "host $(hostname) | job ${SLURM_JOB_ID:-?} | $(date)"
   export PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
   cd "$REPO_DIR"
   exec python -u hpc/energy_report.py --bench-dir "$BENCH_DIR" --fit-dir "$FIT_DIR" \
-       --cards-dir "${CARDS_DIR:-}" --out "$REPORT_DIR" "$@"' _ "$@"
+       --cards-dir "${CARDS_DIR:-}" --out "$REPORT_DIR" --prefix "${FIT_PREFIX:-energy}" "$@"' _ "$@"

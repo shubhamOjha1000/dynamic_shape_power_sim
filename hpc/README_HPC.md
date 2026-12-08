@@ -22,7 +22,7 @@ GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after i
 | `measure.SBATCH`, `simulate.SBATCH` | the two halves of a run |
 | `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps. `qwen3_run.py` also runs Qwen3-32B, OLMo-2 and Phi-4: `$MODEL_ID` picks the checkpoint |
 | `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export, the card energy model) |
-| `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy` |
+| `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy`, then `run.sh energy-cold` |
 
 ## Steps
 
@@ -132,6 +132,11 @@ The template counts come from transformers 4.57.6's source and have not been che
   - Every LLM run is re-simulated with its leave-one-out time factors and energies (`compare_out_factors_loo_factors_<m>_energy_energy_loo_<m>/`). Qwen3-8B is simulated with the card factors, with and without the new energies.
   - `energy_report.py` (CPU) runs after all of them and ends with a verdict: every model's energy above idle, in steps with prefill and in decode-only steps, within ±5% of the real card.
   - `ENERGY_MODEL=<csv> bash hpc/run.sh simulate <run_dir>` reruns one trace with a model file; it combines with `KERNEL_TIME_FACTORS`.
+- The first `energy` run (8 Dec 2026) put decode within ±5% for all six models (−1.4 to −4.6%), but steps with prefill were 5–10% low. The split showed why. The GEMMs matched the bench, but softmax and elementwise came out at about half of what the card spends on them. The bench had reused one tensor per point, so up to ~40 MB the data stayed in L2: about 30 mJ per GB, against 85–120 from HBM. `bash hpc/run.sh energy-cold` measures those two classes again with their inputs cycled through ≥ 512 MB, as the GEMMs were. It submits one chain into `runs/energy-cold_<time>/`:
+  - a bench of softmax and elementwise only (A100, ~15 min). The GEMM points and the gap and heat tests of the newest `runs/energy_*/bench` (or `BASE_BENCH`) are copied in, with a `source` column;
+  - the fit, written as `energycold_card.csv` and `energycold_loo_<model>.csv`, so the first fit's traces stay;
+  - every LLM run and the newest Qwen3-8B run simulated again (`..._energy_energycold_loo_<m>/`, `..._energy_energycold_card/`);
+  - the report, comparing against the first card model's traces.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab

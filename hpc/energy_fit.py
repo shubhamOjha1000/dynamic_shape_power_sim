@@ -31,6 +31,9 @@ SPLIT  each held-out pass of the LLM runs (prefill 128 and 1000, decode at 128 a
 
 Writes into --out: energy_card.csv (the model, written before the split), energy_loo_<model>.csv,
 fit_points.csv, holdout_mm.csv, gap_fit.csv, split.csv. The log ends with ENERGY FIT DONE.
+--prefix P (or FIT_PREFIX) renames the first two P_card.csv and P_loo_<model>.csv: the simulator
+names its results folder after the file (..._energy_P_loo_<model>), so a second fit does not
+overwrite the first one's traces (run.sh energy-cold uses energycold).
 """
 
 import argparse
@@ -292,6 +295,8 @@ def main():
                    help='calibrate.py output, for the old GEMM patch in the split')
     p.add_argument('--art-dir', default=os.environ.get('ART_DIR', ''))
     p.add_argument('--runs-dir', default=os.environ.get('RUNS_DIR', ''))
+    p.add_argument('--prefix', default=os.environ.get('FIT_PREFIX') or 'energy',
+                   help='file names <prefix>_card.csv and <prefix>_loo_<model>.csv')
     a = p.parse_args()
     pc.enter_repo()
     t_start = time.time()
@@ -383,10 +388,10 @@ def main():
                 bench=os.path.abspath(a.bench_dir), card=card.get('card', ''),
                 gpu_uuid=card.get('uuid', ''), bench_host=card.get('host', ''))
     CARD = pd.DataFrame(rows).assign(**meta)
-    card_path = os.path.join(a.out, 'energy_card.csv')
+    card_path = os.path.join(a.out, f'{a.prefix}_card.csv')
     CARD.to_csv(card_path, index=False)                  # first: the simulate jobs need it
-    pc.show(CARD.drop(columns=['bench', 'card', 'gpu_uuid', 'bench_host']), 'energy_card.csv',
-            digits=4)
+    pc.show(CARD.drop(columns=['bench', 'card', 'gpu_uuid', 'bench_host']),
+            os.path.basename(card_path), digits=4)
     for n in notes:
         print('NOTE:', n)
     if 'mm' in card_coef:
@@ -436,7 +441,7 @@ def main():
             L.loc[i, 'roof_gb_per_ms'], L.loc[i, 'roof_gflop_per_ms'] = roof
             L.loc[i, 'n_points'] = int((~has).sum())
             L['fit'] = f'all but {name}'
-            L.to_csv(os.path.join(a.out, f'energy_loo_{name}.csv'), index=False)
+            L.to_csv(os.path.join(a.out, f'{a.prefix}_loo_{name}.csv'), index=False)
     LOO = pd.DataFrame(loo_rows)
     pc.show(LOO, 'mm fitted without the model\'s shapes, predicting them (error %)', digits=2)
 

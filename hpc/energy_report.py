@@ -19,6 +19,8 @@ steps; the simulator on the real steps and on its own clock) and per spiky burst
 VERDICT: the new model holds if, for every model, the energy above idle of both phases (summed
 over the three conditions, the simulator on the real steps) is within +-5% of the real card.
 The log ends with ENERGY REPORT DONE.
+--prefix P reads the fit's P_card.csv and P_loo_*.csv (default energy); --old-label says what the
+old folders are (run.sh energy-cold: the first card model's traces, not EnergAIzer's).
 """
 
 import argparse
@@ -144,7 +146,11 @@ def main():
                    metavar=('OLD_DIR', 'NEW_DIR', 'LABEL'))
     p.add_argument('--new-model', default='', help='the LABEL of the model nothing was fitted on')
     p.add_argument('--out', required=True)
+    p.add_argument('--prefix', default=os.environ.get('FIT_PREFIX') or 'energy')
+    p.add_argument('--old-label', default='EnergAIzer energies',
+                   help='what the OLD_DIR traces are')
     a = p.parse_args()
+    card_csv = f'{a.prefix}_card.csv'
     os.makedirs(a.out, exist_ok=True)
     problems = []
 
@@ -178,7 +184,10 @@ def main():
             print(f"start {card.get('idle_w', np.nan):.2f} W at {card.get('idle_temp_c', np.nan):.0f} C; "
                   f'during the bench {I.idle_w.min():.2f}-{I.idle_w.max():.2f} W at '
                   f'{I.idle_temp_c.min():.0f}-{I.idle_temp_c.max():.0f} C ({len(I)} checks)')
-    E = read_csv(os.path.join(a.fit_dir, 'energy_card.csv'))
+    if B is not None and 'source' in B.columns:
+        print('points by source (this job, or copied from a base bench):')
+        print(B.groupby(['source', 'cls']).key.nunique().to_string())
+    E = read_csv(os.path.join(a.fit_dir, card_csv))
     if E is not None and len(E):
         print(f"heat slope used for reference: {E.heat_w_per_c.iloc[0]:+.3f} W per C")
 
@@ -245,8 +254,8 @@ def main():
     # ---- 5. the fit
     pc.banner('5. The fit and its held-out checks')
     if E is None:
-        problems.append('no energy_card.csv (read the fit log)')
-        print('no energy_card.csv in', a.fit_dir)
+        problems.append(f'no {card_csv} (read the fit log)')
+        print(f'no {card_csv} in', a.fit_dir)
     else:
         cols = [c for c in ('kernel_class', 'form', 'e0_mj', 'mj_per_gb', 'mj_per_gflop', 'mj_per_ms',
                             'n_points', 'rel_rms_pct', 'heldout_rms_pct') if c in E.columns]
@@ -255,7 +264,7 @@ def main():
         if H is not None and len(H):
             pc.show(H.groupby('tokens').err_pct.agg(['median', 'min', 'max']).reset_index(),
                     'mm at held-out token counts: error %', digits=1)
-        loo = sorted(glob.glob(os.path.join(a.fit_dir, 'energy_loo_*.csv')))
+        loo = sorted(glob.glob(os.path.join(a.fit_dir, f'{a.prefix}_loo_*.csv')))
         if loo:
             L = pd.concat([pd.read_csv(f).assign(file=os.path.basename(f)) for f in loo])
             pc.show(L[L.kernel_class == 'mm'][['file', 'mj_per_gb', 'mj_per_gflop', 'mj_per_ms',
@@ -285,7 +294,7 @@ def main():
                             'err_model_pct', 'waiting_mj']], 'err_pct: EnergAIzer as is; '
                     'err_model_pct: the card model (this model held out)', digits=1)
 
-        pc.banner(f'8. {label}{tag}: whole traces, old (EnergAIzer energies) vs new (card model)')
+        pc.banner(f'8. {label}{tag}: whole traces, old ({a.old_label}) vs new (card model)')
         per = {}
         for ver, d in (('old', old), ('new', new)):
             Sm = read_csv(os.path.join(d, 'summary.csv'))

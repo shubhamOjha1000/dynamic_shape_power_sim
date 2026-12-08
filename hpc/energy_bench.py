@@ -5,6 +5,8 @@ from microbenchmarks only. No LLM run goes into the constants.
 
     python hpc/energy_bench.py --out DIR            # via: bash hpc/run.sh energy  (~50 min)
     python hpc/energy_bench.py --out DIR --quick    # ~10 min: a subset, to compare cards
+    python hpc/energy_bench.py --out DIR --only softmax,elementwise --base OLD_BENCH_DIR
+        # via: bash hpc/run.sh energy-cold (~15 min): those classes again, the rest copied in
 
 Why: with the kernel times corrected, the simulator's energy is off in both directions. Decode is
 +3..+17% (EnergAIzer prices decode GEMMs at up to ~136 mJ per GB of weights; this card's
@@ -23,6 +25,10 @@ energy counter (never from power peaks):
   softmax      fp32 rows, decode and prefill sizes
   elementwise  every (op, precision) the templates use: casts, x^2, x + c, x * c, x * y, x + y,
                SiLU, from 128 to 33.5 M elements
+               Both with their inputs cycled too (>= 512 MB, at most 64 copies). The first bench
+               (2026-12-08) reused one tensor: up to ~40 MB it stayed in L2 and cost ~30 mJ per GB
+               against ~85-120 from HBM, so the fit priced prefill's softmax and elementwise
+               kernels at about half of what the card spends on them in a real pass.
   gap          one small kernel, then the CPU waits g us before launching the next: the power
                above idle while the GPU waits for the CPU (the simulator's host_wait_w)
   heat         45 s of large GEMMs, then 60 s of idle: idle power against GPU temperature
@@ -30,6 +36,9 @@ Every point carries its features from ps_common.entry_features, the function the
 so the fit and the simulator agree on GB and GFLOP. The idle floor is re-measured every 45 s, with
 the GPU temperature, and the points run in a new shuffled order each round. Order: round 1, the
 gap test, the heat test, then the other rounds; --max-min stops early but still writes everything.
+--only CLASSES measures those classes alone, with no gap or heat test; with --base, a finished
+bench's points of the other classes (column source = its folder) and its gap.csv and thermal.csv
+are copied in, so energy_fit.py and energy_report.py read --out as one whole bench.
 
 Writes into --out (checkpointed as it goes): points.csv (one row per round and point), gap.csv,
 thermal.csv, kernels.csv (the kernels each point launched), card.json, env_bench.json.
@@ -41,6 +50,7 @@ import functools
 import json
 import math
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -53,7 +63,8 @@ import numpy as np                                         # noqa: E402
 import pandas as pd                                        # noqa: E402
 
 TARGET_MHZ = 900
-COLD_BYTES = 512e6        # operand copies cycled in mm and bmm: >12x the 40 MB L2
+CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
+COLD_BYTES = 512e6        # operand copies cycled in every class: >12x the 40 MB L2
 MAX_COPIES = 64
 GRAPH_US = 2000.0         # one graph replay lasts at least this long
 IDLE_S = 4.0
@@ -132,24 +143,43 @@ def build_bmm(role, heads, M, N, K):
 
 
 def build_softmax(rows, keys):
+    """fp32 rows, cycling through input copies (cold, as in a real pass)."""
     import torch
-    x = torch.randn(rows, keys, device='cuda', dtype=torch.float32)
-    return (lambda: torch.softmax(x, dim=-1)), 1, x
+    xs = [torch.randn(rows, keys, device='cuda', dtype=torch.float32)
+          for _ in range(copies_for(4 * rows * keys, at_least=2))]
+    i = [0]
+
+    def fn():
+        x = xs[i[0] % len(xs)]
+        i[0] += 1
+        torch.softmax(x, dim=-1)
+    return fn, len(xs), xs
 
 
 def build_ew(op_name, prec, dim):
+    """One elementwise op, cycling through input copies (cold, as in a real pass)."""
     import torch
-    x = torch.randn(dim, device='cuda', dtype=_dtype(prec))
-    y = torch.randn(dim, device='cuda', dtype=_dtype(prec))
-    fns = {'typecast_to_fp32': lambda: x.float(),                 # x is bf16
-           'typecast_to_bf16': lambda: x.to(torch.bfloat16),      # x is fp32
-           'unspecified_scalar': lambda: x.pow(2),
-           'scalar_add': lambda: x + 1.0,
-           'scalar_mul': lambda: x * 0.5,
-           'pointwise_mul': lambda: x * y,
-           'pointwise_add': lambda: x + y,
-           'silu': lambda: torch.nn.functional.silu(x)}
-    return fns[op_name], 1, (x, y)
+    fns = {'typecast_to_fp32': lambda x, y: x.float(),                 # x is bf16
+           'typecast_to_bf16': lambda x, y: x.to(torch.bfloat16),      # x is fp32
+           'unspecified_scalar': lambda x, y: x.pow(2),
+           'scalar_add': lambda x, y: x + 1.0,
+           'scalar_mul': lambda x, y: x * 0.5,
+           'pointwise_mul': lambda x, y: x * y,
+           'pointwise_add': lambda x, y: x + y,
+           'silu': lambda x, y: torch.nn.functional.silu(x)}
+    dt = _dtype(prec)
+    two = op_name in ('pointwise_mul', 'pointwise_add')
+    n = copies_for(dim * (2 if prec == 'bf16' else 4) * (2 if two else 1), at_least=2)
+    xs = [torch.randn(dim, device='cuda', dtype=dt) for _ in range(n)]
+    ys = [torch.randn(dim, device='cuda', dtype=dt) for _ in range(n)] if two else xs
+    f = fns[op_name]
+    i = [0]
+
+    def fn():
+        k = i[0] % n
+        i[0] += 1
+        f(xs[k], ys[k])
+    return fn, n, (xs, ys)
 
 
 def gemm_entry(m, n, k, batch=1):
@@ -169,7 +199,7 @@ def make_point(key, name, entry, build, **cols):
 def make_points(shapes, P, quick):
     pts = []
     keys = sorted(shapes, key=lambda s: s[0] * s[1])
-    if quick:                                  # four shapes across the size range
+    if quick and keys:                         # four shapes across the size range
         keys = [keys[i] for i in sorted({0, len(keys) // 3, 2 * len(keys) // 3, len(keys) - 1})]
     for N, K in keys:
         s = shapes[(N, K)]
@@ -338,6 +368,27 @@ def heat_test(nvml):
     return df
 
 
+def load_base(base, only, out):
+    """A finished bench's points and kernels of the classes not in `only`; its gap and heat
+    tests copied into `out`."""
+    pts_path = os.path.join(base, 'points.csv')
+    if not os.path.isfile(pts_path):
+        raise SystemExit(f'--base: no {pts_path}')
+    P = pd.read_csv(pts_path)
+    P = P[~P.cls.isin(only)].assign(source=base)
+    kp = os.path.join(base, 'kernels.csv')
+    K = pd.read_csv(kp) if os.path.isfile(kp) else pd.DataFrame()
+    if 'cls' in K.columns:
+        K = K[~K.cls.isin(only)].assign(source=base)
+    for name in ('gap.csv', 'thermal.csv'):
+        src = os.path.join(base, name)
+        if os.path.isfile(src):
+            shutil.copy(src, os.path.join(out, name))
+    print(f'base bench {base}: {P.key.nunique()} points of {sorted(P.cls.unique())} copied in, '
+          f'with its gap and heat tests')
+    return P, K
+
+
 # ============================================================================ main
 
 def main():
@@ -352,11 +403,26 @@ def main():
                    help='start no new point after this many minutes (0: no limit)')
     p.add_argument('--no-clock-check', action='store_true',
                    default=os.environ.get('NO_CLOCK_CHECK', '0') == '1')
+    p.add_argument('--only', default='',
+                   help='comma list of classes to measure (mm, bmm, softmax, elementwise); '
+                        'no gap or heat test')
+    p.add_argument('--base', default='',
+                   help='with --only: a finished bench whose other classes, gap and heat tests '
+                        'are copied in')
     a = p.parse_args()
     a.out = os.path.abspath(a.out)
     rounds = a.rounds or (1 if a.quick else 2)
     P = QUICK if a.quick else FULL
+    only = [c.strip() for c in a.only.split(',') if c.strip()]
+    if set(only) - set(CLASSES):
+        raise SystemExit(f'--only: unknown class {sorted(set(only) - set(CLASSES))}; '
+                         f'choose from {CLASSES}')
+    if a.base and not only:
+        raise SystemExit('--base needs --only (the classes measured again)')
+    classes = only or list(CLASSES)
     os.makedirs(a.out, exist_ok=True)
+    base_pts, base_k = (load_base(os.path.abspath(a.base), only, a.out) if a.base
+                        else (pd.DataFrame(), pd.DataFrame()))
     pc.enter_repo()
     import torch
     if not torch.cuda.is_available():
@@ -370,16 +436,30 @@ def main():
     card = dict(card=nvml.card, uuid=nvml.uuid, host=env['host'], job=env['slurm_job_id'],
                 mode='quick' if a.quick else 'full', idle_w=clk['idle_w'],
                 idle_mhz=clk['idle_mhz'], idle_temp_c=clk['idle_temp_c'],
-                load_mhz=clk['load_mhz'], rounds=rounds, bench_s=a.bench_s)
+                load_mhz=clk['load_mhz'], rounds=rounds, bench_s=a.bench_s, classes=classes,
+                base=os.path.abspath(a.base) if a.base else '')
+    if a.base:
+        cj = os.path.join(a.base, 'card.json')
+        if os.path.isfile(cj):
+            with open(cj) as f:
+                b = json.load(f)
+            card.update(base_uuid=b.get('uuid', ''), base_host=b.get('host', ''))
+            same = b.get('uuid') == nvml.uuid
+            print(f"base bench card {b.get('uuid', '?')} ({b.get('host', '?')}): "
+                  f"{'the same card' if same else 'another card (cards differ by ~4%)'}")
     with open(os.path.join(a.out, 'card.json'), 'w') as f:
         json.dump(card, f, indent=2)
     trace = os.path.join(a.out, 'tmp_trace.json')
 
-    pc.banner('The weight matrices, from the checkpoints (layer 0 and the LM head)')
-    shapes = gb.load_shapes(gb.MODELS)
-    if not shapes:
-        raise SystemExit('no checkpoint found in the cache: run  bash hpc/run.sh stage  first')
-    pts = make_points(shapes, P, a.quick)
+    shapes = {}
+    if 'mm' in classes:
+        pc.banner('The weight matrices, from the checkpoints (layer 0 and the LM head)')
+        shapes = gb.load_shapes(gb.MODELS)
+        if not shapes:
+            raise SystemExit('no checkpoint found in the cache: run  bash hpc/run.sh stage  first')
+    pts = [q for q in make_points(shapes, P, a.quick) if q['cls'] in classes]
+    if not pts:
+        raise SystemExit(f'no points for {classes}')
     counts = pd.Series([q['cls'] for q in pts]).value_counts()
     est = rounds * len(pts) * (a.bench_s + 1.3) / 60 * 1.12
     pc.banner(f"{'QUICK' if a.quick else 'FULL'} bench: {len(pts)} points a round "
@@ -397,8 +477,12 @@ def main():
         return state['idle']
 
     def save():
-        pd.DataFrame(rows).to_csv(os.path.join(a.out, 'points.csv'), index=False)
-        pd.DataFrame(krows).to_csv(os.path.join(a.out, 'kernels.csv'), index=False)
+        own, kown = pd.DataFrame(rows), pd.DataFrame(krows)
+        if a.base:
+            own = pd.concat([own.assign(source='this job'), base_pts], ignore_index=True, sort=False)
+            kown = pd.concat([kown.assign(source='this job'), base_k], ignore_index=True, sort=False)
+        own.to_csv(os.path.join(a.out, 'points.csv'), index=False)
+        kown.to_csv(os.path.join(a.out, 'kernels.csv'), index=False)
         if gaps:
             pd.DataFrame(gaps).to_csv(os.path.join(a.out, 'gap.csv'), index=False)
 
@@ -433,8 +517,9 @@ def main():
     pc.banner('Round 1')
     run_round(1)
 
-    pc.banner('Gap test: power above idle while the GPU waits for the CPU')
-    for rnd in range(1, (2 if a.quick else rounds) + 1):
+    if not only:
+        pc.banner('Gap test: power above idle while the GPU waits for the CPU')
+    for rnd in range(1, (0 if only else 2 if a.quick else rounds) + 1):
         rng = np.random.default_rng(100 + rnd)
         for g in [P['gaps'][i] for i in rng.permutation(len(P['gaps']))]:
             if time.time() > t_stop:
@@ -452,7 +537,7 @@ def main():
                   f"{r['w_above_idle']:6.2f} W above idle, {r['sm_mhz']:.0f} MHz", flush=True)
     save()
 
-    if not a.quick and time.time() + HEAT_S + COOL_S < t_stop:
+    if not a.quick and not only and time.time() + HEAT_S + COOL_S < t_stop:
         pc.banner(f'Heat test: {HEAT_S:.0f} s of large GEMMs, then {COOL_S:.0f} s idle')
         try:
             th = heat_test(nvml)
@@ -482,8 +567,9 @@ def main():
           f'below {TARGET_MHZ - 15} MHz; {int((~B.graph.astype(bool)).sum())} without a CUDA graph')
     med = B.groupby('key').agg(cls=('cls', 'first'), gb=('gb', 'first'), gflop=('gflop', 'first'),
                                dyn_mj=('dyn_mj', 'median'), kernel_us=('kernel_us', 'median'))
-    mm = B[B.cls == 'mm'].groupby(['N', 'K', 'tokens']).dyn_mj.median().reset_index()
+    mm = B[B.cls == 'mm']
     if len(mm):
+        mm = mm.groupby(['N', 'K', 'tokens']).dyn_mj.median().reset_index()
         one = mm[mm.tokens == 1].assign(mj_per_gb=lambda d: d.dyn_mj / (2e-9 * d.N * d.K))
         print(f'decode GEMMs (1 token): {one.mj_per_gb.min():.0f}-{one.mj_per_gb.max():.0f} mJ per '
               f'GB of weights, median {one.mj_per_gb.median():.0f} (gemm_bench step D: ~110)')
@@ -493,7 +579,17 @@ def main():
             print(f'{int(big.tokens.iloc[0])}-token GEMMs: median {(big.dyn_mj / gf).median():.2f} '
                   'mJ per GFLOP')
     for cls, g in med.groupby('cls'):
-        print(f'{cls:12s} {len(g):4d} points, {g.dyn_mj.min():.4f}-{g.dyn_mj.max():.1f} mJ per kernel')
+        big = g[g.gb >= 0.05]
+        per_gb = (f', {(big.dyn_mj / big.gb).median():.0f} mJ per GB at 50 MB and up'
+                  if cls in ('softmax', 'elementwise') and len(big) else '')
+        print(f'{cls:12s} {len(g):4d} points, {g.dyn_mj.min():.4f}-{g.dyn_mj.max():.1f} mJ per '
+              f'kernel{per_gb}')
+    cls_mid = [c for c in ('softmax', 'elementwise') if c in classes]
+    if cls_mid:
+        g = med[med.cls.isin(cls_mid) & (med.gb >= 0.002) & (med.gb < 0.05)]
+        if len(g):
+            print(f'{", ".join(cls_mid)} at 2-50 MB (in L2 if not cycled): median '
+                  f'{(g.dyn_mj / g.gb).median():.0f} mJ per GB (first bench, one tensor: ~30)')
     if len(B):
         print(f"idle floor over the job: {B.idle_w.min():.2f}-{B.idle_w.max():.2f} W at "
               f"{B.idle_temp_c.min():.0f}-{B.idle_temp_c.max():.0f} C (start {clk['idle_w']:.2f} W)")

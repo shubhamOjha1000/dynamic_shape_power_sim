@@ -22,6 +22,9 @@
 #   bash hpc/run.sh energy             the card's own energy model, all chained: A100 bench (+ CARDS=3
 #                                      short ones on other cards), Qwen3-8B measured, fit, every LLM
 #                                      re-simulated, report with a verdict (CAL_DIR: a calibration)
+#   bash hpc/run.sh energy-cold        the same test again with softmax and elementwise measured
+#                                      cold (~15 min A100); the newest energy bench's GEMMs, gap and
+#                                      heat are reused (BASE_BENCH), then fit, re-simulate, report
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -34,8 +37,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy) ;; *)
-  sed -n '2,30p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold) ;; *)
+  sed -n '2,33p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -55,6 +58,52 @@ fi
 
 jobid() { echo "${1%%;*}"; }                  # sbatch --parsable may print "id;cluster"
 stamp="$(date +%Y%m%d_%H%M%S)"
+common="ALL,REPO_DIR=$REPO_DIR"
+
+# ---- shared by energy and energy-cold
+pick_cal_dir() {                               # CAL_DIR, else the newest calibration with card factors
+  local d
+  if [ -z "${CAL_DIR:-}" ]; then
+    for d in "$RUNS_DIR"/calibration_*; do
+      if [ -f "$d/card_factors.csv" ]; then CAL_DIR="$d"; fi
+    done
+  fi
+  if [ -z "${CAL_DIR:-}" ] || [ ! -f "$CAL_DIR/card_factors.csv" ]; then
+    echo "no calibration folder with card_factors.csv: run  bash hpc/run.sh calibrate  or set CAL_DIR"
+    exit 1
+  fi
+  CAL_DIR="$(cd "$CAL_DIR" && pwd)"
+}
+newest_run() {                                 # newest folder of one mode with a measure.pkl
+  local d best=""
+  for d in "$RUNS_DIR/${1}_"*_*; do
+    if [ -f "$d/measure.pkl" ]; then best="$d"; fi
+  done
+  echo "$best"
+}
+collect_llm_runs() {                           # run_dirs, names: each LLM's newest finished run
+  local pair mode n d
+  run_dirs=(); names=()
+  for pair in qwen3:qwen3-14b qwen3-32b:qwen3-32b olmo2-7b:olmo-2-1124-7b \
+              olmo2-13b:olmo-2-1124-13b phi4:phi-4; do
+    mode="${pair%%:*}"; n="${pair#*:}"
+    d="$(newest_run "$mode")"
+    if [ -z "$d" ]; then echo "no finished $mode run in $RUNS_DIR: left out"; continue; fi
+    if [ ! -f "$CAL_DIR/loo_factors_$n.csv" ]; then
+      echo "no $CAL_DIR/loo_factors_$n.csv: $mode left out"; continue
+    fi
+    run_dirs+=("$d"); names+=("$n")
+  done
+  if [ "${#run_dirs[@]}" -lt 2 ]; then echo "need at least two finished LLM runs"; exit 1; fi
+}
+sim() {   # sim NAME RUN_DIR TIME DEPENDENCY FACTORS [ENERGY_CSV] -> the job id
+  local exp="$common,MODEL=qwen3,RUN_DIR=$2,KERNEL_TIME_FACTORS=$5"
+  local extra=()
+  if [ -n "${6:-}" ]; then exp="$exp,ENERGY_MODEL=$6"; fi
+  if [ -n "$4" ]; then extra=(--dependency="$4" --kill-on-invalid-dep=yes); fi
+  jobid "$(sbatch --parsable --job-name="$1" --time="$3" ${extra[@]+"${extra[@]}"} \
+           --output="$2/%x-%j.out" --export="$exp" "$HERE/simulate.SBATCH")"
+}
 
 case "$what" in
 stage)
@@ -212,40 +261,12 @@ energy)
   #   simulate  each LLM run again with its leave-one-out time factors (CAL_DIR) and energies;
   #             Qwen3-8B with the card factors, with and without the new energies
   #   report    after all of them, whatever their result: the verdict
-  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS
+  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS FIT_PREFIX
   RUN_DIR="$RUNS_DIR/energy_$stamp"; mkdir -p "$RUN_DIR"
   BENCH_DIR="$RUN_DIR/bench"; FIT_DIR="$RUN_DIR/fit"; CARDS_DIR="$RUN_DIR/cards"
   REPORT_DIR="$RUN_DIR/report"; NEW_DIR="$RUNS_DIR/qwen3-8b_$stamp"
-  if [ -z "${CAL_DIR:-}" ]; then                 # the newest calibration with card factors
-    for d in "$RUNS_DIR"/calibration_*; do
-      if [ -f "$d/card_factors.csv" ]; then CAL_DIR="$d"; fi
-    done
-  fi
-  if [ -z "${CAL_DIR:-}" ] || [ ! -f "$CAL_DIR/card_factors.csv" ]; then
-    echo "no calibration folder with card_factors.csv: run  bash hpc/run.sh calibrate  or set CAL_DIR"
-    exit 1
-  fi
-  CAL_DIR="$(cd "$CAL_DIR" && pwd)"
-  newest_run() {                                 # newest folder of one mode with a measure.pkl
-    local d best=""
-    for d in "$RUNS_DIR/${1}_"*_*; do
-      if [ -f "$d/measure.pkl" ]; then best="$d"; fi
-    done
-    echo "$best"
-  }
-  run_dirs=(); names=()
-  for pair in qwen3:qwen3-14b qwen3-32b:qwen3-32b olmo2-7b:olmo-2-1124-7b \
-              olmo2-13b:olmo-2-1124-13b phi4:phi-4; do
-    mode="${pair%%:*}"; n="${pair#*:}"
-    d="$(newest_run "$mode")"
-    if [ -z "$d" ]; then echo "no finished $mode run in $RUNS_DIR: left out"; continue; fi
-    if [ ! -f "$CAL_DIR/loo_factors_$n.csv" ]; then
-      echo "no $CAL_DIR/loo_factors_$n.csv: $mode left out"; continue
-    fi
-    run_dirs+=("$d"); names+=("$n")
-  done
-  if [ "${#run_dirs[@]}" -lt 2 ]; then echo "need at least two finished LLM runs"; exit 1; fi
-  common="ALL,REPO_DIR=$REPO_DIR"
+  pick_cal_dir
+  collect_llm_runs
   deadline="$(date -d '+8 hours' +%Y-%m-%dT%H:%M:%S)"
 
   fid=$(jobid "$(FETCH_MODELS=Qwen/Qwen3-8B sbatch --parsable --output="$RUN_DIR/%x-%j.out" \
@@ -275,14 +296,6 @@ energy)
          --export="$common,BENCH_DIR=$BENCH_DIR,FIT_DIR=$FIT_DIR,CAL_DIR=$CAL_DIR" \
          "$HERE/energy_fit.SBATCH" "${run_dirs[@]}")")
 
-  sim() {   # sim NAME RUN_DIR TIME DEPENDENCY FACTORS [ENERGY_CSV] -> the job id
-    local exp="$common,MODEL=qwen3,RUN_DIR=$2,KERNEL_TIME_FACTORS=$5"
-    local extra=()
-    if [ -n "${6:-}" ]; then exp="$exp,ENERGY_MODEL=$6"; fi
-    if [ -n "$4" ]; then extra=(--dependency="$4" --kill-on-invalid-dep=yes); fi
-    jobid "$(sbatch --parsable --job-name="$1" --time="$3" ${extra[@]+"${extra[@]}"} \
-             --output="$2/%x-%j.out" --export="$exp" "$HERE/simulate.SBATCH")"
-  }
   # One model's jobs run one after another: each writes the model's templates/ files.
   sids=(); pairs=()
   for k in "${!run_dirs[@]}"; do
@@ -320,6 +333,85 @@ energy)
   echo "  fit      $fit (CPU)                 $RUN_DIR/ps-energy-fit-$fit.out       ends ENERGY FIT DONE"
   echo "  simulate ${sids[*]} (CPU; logs in each run folder)"
   echo "  report   $rid (CPU, after all)      $RUN_DIR/ps-energy-report-$rid.out    ends ENERGY REPORT DONE"
+  ;;
+
+energy-cold)
+  # The energy test again, softmax and elementwise measured cold. The first bench reused one
+  # tensor per point: up to ~40 MB it stayed in L2 (~30 mJ/GB against ~85-120 from HBM), so prefill's
+  # non-GEMM kernels came out at about half of what the card spends (split.csv, rest -42..-52%).
+  #   bench     softmax + elementwise only, inputs cycled (~15 min A100); the GEMM points, gap and
+  #             heat tests of the newest energy_*/bench (or BASE_BENCH) are copied in
+  #   fit       energycold_card.csv, energycold_loo_<model>.csv (the first fit's files stay)
+  #   simulate  every LLM run and the newest Qwen3-8B run with the new energies (CPU)
+  #   report    against the first card model's traces: the verdict
+  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS
+  pick_cal_dir
+  if [ -z "${BASE_BENCH:-}" ]; then
+    for d in "$RUNS_DIR"/energy_*/bench; do
+      if [ -f "$d/points.csv" ] && [ -f "$d/gap.csv" ]; then BASE_BENCH="$d"; fi
+    done
+  fi
+  if [ -z "${BASE_BENCH:-}" ] || [ ! -f "$BASE_BENCH/points.csv" ]; then
+    echo "no finished energy bench (runs/energy_*/bench/points.csv): run the energy mode first, or set BASE_BENCH"
+    exit 1
+  fi
+  BASE_BENCH="$(cd "$BASE_BENCH" && pwd)"
+  collect_llm_runs
+  NEW_DIR="$(newest_run qwen3-8b)"
+  P=energycold
+  RUN_DIR="$RUNS_DIR/energy-cold_$stamp"; mkdir -p "$RUN_DIR"
+  BENCH_DIR="$RUN_DIR/bench"; FIT_DIR="$RUN_DIR/fit"; REPORT_DIR="$RUN_DIR/report"
+
+  # shellcheck disable=SC2086
+  bid=$(jobid "$(BENCH_ARGS="--only softmax,elementwise --base $BASE_BENCH --max-min ${BENCH_MAX_MIN:-40}" \
+         sbatch --parsable --job-name=ps-energy-cold-bench --gres="$GPU_GRES" $EXTRA_SBATCH_ARGS \
+         --time="${BENCH_TIME:-01:00:00}" --output="$RUN_DIR/%x-%j.out" \
+         --export="$common,BENCH_DIR=$BENCH_DIR" "$HERE/energy_bench.SBATCH")")
+  fit=$(jobid "$(sbatch --parsable --job-name=ps-energy-cold-fit \
+         --dependency="afterok:$bid" --kill-on-invalid-dep=yes --output="$RUN_DIR/%x-%j.out" \
+         --export="$common,BENCH_DIR=$BENCH_DIR,FIT_DIR=$FIT_DIR,CAL_DIR=$CAL_DIR,FIT_PREFIX=$P" \
+         "$HERE/energy_fit.SBATCH" "${run_dirs[@]}")")
+
+  # One simulate job per run folder; old = the first card model's traces where they exist.
+  sids=(); pairs=()
+  for k in "${!run_dirs[@]}"; do
+    d="${run_dirs[$k]}"; n="${names[$k]}"; t=04:00:00
+    if [ "$n" = qwen3-32b ]; then t=06:00:00; fi
+    base="$d/compare_out_factors_loo_factors_$n"; old="${base}_energy_energy_loo_$n"
+    if [ ! -f "$old/summary.csv" ]; then
+      echo "$n: no first card-model traces in $old; compared with EnergAIzer's instead"; old="$base"
+    fi
+    sids+=("$(sim "ps-$n-cold-simulate" "$d" "$t" "afterok:$fit" "$CAL_DIR/loo_factors_$n.csv" \
+              "$FIT_DIR/${P}_loo_$n.csv")")
+    pairs+=(--pair "$old" "${base}_energy_${P}_loo_$n" "$n")
+  done
+  if [ -n "$NEW_DIR" ]; then
+    base8="$NEW_DIR/compare_out_factors_card_factors"; old8="${base8}_energy_energy_card"
+    if [ ! -f "$old8/summary.csv" ]; then
+      echo "qwen3-8b: no first card-model traces in $old8; compared with EnergAIzer's instead"
+      old8="$base8"
+    fi
+    sids+=("$(sim ps-qwen3-8b-cold-simulate "$NEW_DIR" 04:00:00 "afterok:$fit" \
+              "$CAL_DIR/card_factors.csv" "$FIT_DIR/${P}_card.csv")")
+    pairs+=(--pair "$old8" "${base8}_energy_${P}_card" qwen3-8b)
+  else
+    echo "no finished Qwen3-8B run (runs/qwen3-8b_*): the unseen-model check is left out"
+  fi
+
+  deps="$bid:$fit"
+  for x in "${sids[@]}"; do deps="$deps:$x"; done
+  rid=$(jobid "$(sbatch --parsable --job-name=ps-energy-cold-report \
+         --dependency="afterany:$deps" --output="$RUN_DIR/%x-%j.out" \
+         --export="$common,BENCH_DIR=$BENCH_DIR,FIT_DIR=$FIT_DIR,REPORT_DIR=$REPORT_DIR,FIT_PREFIX=$P" \
+         "$HERE/energy_report.SBATCH" "${pairs[@]}" --new-model qwen3-8b \
+         --old-label "first card model, softmax and elementwise measured warm")")
+
+  echo "energy-cold test: $RUN_DIR   (base bench: $BASE_BENCH; calibration: $CAL_DIR)"
+  echo "  LLM runs : ${run_dirs[*]} ${NEW_DIR}"
+  echo "  bench    $bid (A100, ~15 min)       $RUN_DIR/ps-energy-cold-bench-$bid.out    ends ENERGY BENCH DONE"
+  echo "  fit      $fit (CPU)                 $RUN_DIR/ps-energy-cold-fit-$fit.out      ends ENERGY FIT DONE"
+  echo "  simulate ${sids[*]} (CPU; logs ps-<model>-cold-simulate-<id>.out in each run folder)"
+  echo "  report   $rid (CPU, after all)      $RUN_DIR/ps-energy-cold-report-$rid.out   ends ENERGY REPORT DONE"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"
