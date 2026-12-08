@@ -7,13 +7,14 @@
 #SBATCH --time=01:00:00
 # The GPU half of one model's run: idle floor and clock check, kernel profiles, the real
 # traffic runs, and (GPT-2) the measured prices. Writes $RUN_DIR/measure.pkl.
-# Submit with:  bash hpc/run.sh gpt2   (or qwen3). run.sh adds --gres and --time.
+# Submit with:  bash hpc/run.sh gpt2   (or qwen3, qwen3-32b, olmo2-7b, olmo2-13b, phi4).
+# run.sh adds --gres and --time, and sets MODEL (the script) and MODEL_ID (the checkpoint).
 set -euo pipefail
 : "${REPO_DIR:?submit with: bash hpc/run.sh gpt2|qwen3}"
 : "${MODEL:?submit with: bash hpc/run.sh gpt2|qwen3}"
 : "${RUN_DIR:?submit with: bash hpc/run.sh gpt2|qwen3}"
 source "$REPO_DIR/hpc/config.sh"
-echo "host $(hostname) | job ${SLURM_JOB_ID:-?} | model $MODEL | $(date) | GPU_FREQ $GPU_FREQ"
+echo "host $(hostname) | job ${SLURM_JOB_ID:-?} | model $MODEL ${MODEL_ID:-} | $(date) | GPU_FREQ $GPU_FREQ"
 echo "run dir $RUN_DIR"
 nvidia-smi --query-gpu=index,name,uuid,clocks.sm,clocks.max.sm,clocks.mem,power.draw \
            --format=csv || true

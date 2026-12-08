@@ -1,11 +1,15 @@
 """
 Qwen3-14B on a Torch A100: notebooks/A100_Qwen3_14B_Colab.ipynb as two batch steps.
+The same steps run any model dynshape/llama.py has a template for: $MODEL_ID picks it
+(Qwen/Qwen3-32B, allenai/OLMo-2-1124-7B, allenai/OLMo-2-1124-13B, microsoft/phi-4), and
+hpc/run.sh sets it from the mode (qwen3, qwen3-32b, olmo2-7b, olmo2-13b, phi4).
 
     python hpc/qwen3_run.py measure  --run-dir DIR   # GPU job: kernel check, pass loops, real runs
     python hpc/qwen3_run.py simulate --run-dir DIR   # CPU job: EnergAIzer, simulator, outputs
 
 Run them through hpc/run.sh. Settings below are the notebook's section 0, unchanged.
-Outputs land in DIR/compare_out and DIR/qwen3_sim_vs_real.zip.
+Outputs land in DIR/compare_out and DIR/<model>_sim_vs_real.zip. simulate takes the model
+from measure.pkl, not from $MODEL_ID.
 
 One difference to know: KV_FRACTION of the free memory sizes the scheduler's KV pool, and
 an 80 GB card has about 5x the free memory of Colab's 40 GB one. These conditions need
@@ -30,7 +34,7 @@ import numpy as np                                         # noqa: E402
 import pandas as pd                                        # noqa: E402
 
 SETTINGS = dict(
-    MODEL_ID='Qwen/Qwen3-14B',   # ungated: no token needed
+    MODEL_ID=os.environ.get('MODEL_ID') or 'Qwen/Qwen3-14B',   # all five are ungated
     CONDITIONS={
         # Mixed: zipf lengths, prompt:output 4:1, prompt + output <= 960 tokens.
         'light':  dict(kind='gamma', n=16, qps=0.5, cv=1.0),     # requests rarely overlap
@@ -89,7 +93,7 @@ def measure(args):
     nvml = pc.Nvml()
     clk = pc.idle_and_clock(nvml, settings['TARGET_MHZ'], require=not args.no_clock_check)
 
-    # ---- section 3: Qwen3-14B, and the executor
+    # ---- section 3: the model, and the executor
     pc.banner(f"{settings['MODEL_ID']}, and the executor")
     from transformers import AutoModelForCausalLM, DynamicCache
     from dynshape import LlamaShape, prompt_token_ids
@@ -107,7 +111,8 @@ def measure(args):
     torch.set_grad_enabled(False)
     SHAPE = LlamaShape.from_hf_config(model.config, name=MODEL_ID.split('/')[-1].lower())
     MC = SHAPE.model_config()
-    print(f'{MODEL_ID} loaded in {time.time() - t0:.0f} s')
+    print(f'{MODEL_ID} loaded in {time.time() - t0:.0f} s ({SHAPE.family} layout, '
+          f'{torch.cuda.memory_allocated() / 1e9:.1f} GB on the GPU)')
     print(f'  {SHAPE}')
     print(f'  attention: {model.config._attn_implementation}, '
           f'{SHAPE.parameters() / 1e9:.1f} B parameters')
@@ -238,8 +243,8 @@ def simulate(args):
     MC = SHAPE.model_config()
     IDLE_W = m['clock']['idle_w']
 
-    # ---- section 4: EnergAIzer, and the Qwen3 templates
-    pc.banner('EnergAIzer, and the Qwen3 templates')
+    # ---- section 4: EnergAIzer, and the model's templates
+    pc.banner(f"EnergAIzer, and the {settings['MODEL_ID']} templates ({SHAPE.family} layout)")
     TDIR = f'templates/{SHAPE.name}'
     write_llama_templates(SHAPE, TDIR)
     rw = ShapeRewriter.from_dir(TDIR, model=SHAPE.name, b0=ANCHORS[0][0], s0=ANCHORS[0][1])
@@ -248,7 +253,7 @@ def simulate(args):
     print(' ', mixed_report(rw))
     if XS is not None:
         print(' ', extras_report(rw, XS))
-    BENCH = pd.DataFrame()               # no measured prices for Qwen3 yet
+    BENCH = pd.DataFrame()               # no measured prices for these models yet
     gee, LUT_IDLE_W, _root = pc.build_energaizer(args.art_dir)
     bucketing = pc.Bucketing(settings['BUCKET'])
 
@@ -371,7 +376,7 @@ def simulate(args):
         'idle_w_at_target_clock': clk['warm_idle_w'],
         'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S']}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
-              'qwen3_sim_vs_real.zip')
+              f'{SHAPE.name}_sim_vs_real.zip')
     pc.headline(SUMMARY, CORR)
 
 

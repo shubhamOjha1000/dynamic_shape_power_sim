@@ -43,7 +43,7 @@ EOF
     python -m pip install --no-cache-dir torch
   fi
   python -m pip install --no-cache-dir "$TRANSFORMERS_SPEC" accelerate huggingface_hub \
-      safetensors nvidia-ml-py numpy pandas matplotlib scipy scikit-learn cvxpy opt-einsum \
+      safetensors nvidia-ml-py numpy 'pandas<3' matplotlib scipy scikit-learn cvxpy opt-einsum \
       pyyaml tqdm gdown pytest
   echo "new environment ready in the overlay"
   exit 0

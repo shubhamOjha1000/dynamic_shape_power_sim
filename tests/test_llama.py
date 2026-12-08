@@ -20,6 +20,10 @@ TINY = LlamaShape(name="tiny-llama", hidden=256, heads=4, kv_heads=4,
                   intermediate=688, layers=2, vocab=32000, max_position=2048)
 GQA = LlamaShape(name="tiny-gqa", hidden=512, heads=8, kv_heads=2,
                  intermediate=1376, layers=2, vocab=32000, max_position=2048)
+TINY_OLMO = LlamaShape(name="tiny-olmo2", hidden=256, heads=4, kv_heads=4, intermediate=688,
+                       layers=2, vocab=32000, max_position=2048, qk_norm=True, family="olmo2")
+TINY_PHI = LlamaShape(name="tiny-phi3", hidden=256, heads=4, kv_heads=2, intermediate=688,
+                      layers=2, vocab=32000, max_position=2048, family="phi3")
 
 
 def rewriter_for(shape, tmp_path):
@@ -52,7 +56,7 @@ def test_the_13b_template_has_the_predicted_length():
 
 
 def test_the_learned_law_reproduces_the_generator_anywhere(tmp_path):
-    for shape in (TINY, GQA):
+    for shape in (TINY, GQA, TINY_OLMO, TINY_PHI):
         rw = rewriter_for(shape, tmp_path)
         for b, s in ((1, 1000), (3, 77), (1, 1), (5, 2048)):
             assert rw.expand(b, s, "prefill") == llama_template(shape, b, s), (shape.name, b, s)
@@ -198,3 +202,110 @@ def test_a_qwen3_config_reads_its_head_dim_and_qk_norm():
     assert s == QWEN3_14B
     assert abs(s.parameters() / 1e9 - 14.8) < 0.1
     assert s.kv_bytes_per_token() == 2 * 2 * 1024 * 40
+
+
+# -- Qwen3-32B, OLMo-2 (post-norm, fp32 RoPE), Phi-4 (fused projections) ------------
+
+from dynshape.llama import OLMO2_7B, OLMO2_13B, PHI_4, QWEN3_32B
+
+
+@pytest.mark.parametrize("shape,entries,prefill_extras,decode_extras", [
+    (QWEN3_32B, 3858, 330, 266),
+    (OLMO2_7B, 2000, 106, 74),
+    (OLMO2_13B, 2496, 130, 90),
+    (PHI_4, 1738, 210, 170),
+])
+def test_the_new_models_have_the_predicted_counts(shape, entries, prefill_extras,
+                                                  decode_extras, tmp_path):
+    assert n_template_entries(shape) == entries
+    assert len(llama_template(shape, 1, 128)) == entries
+    x = llama_extras(shape)
+    assert x.launches(1000, shape.layers) == prefill_extras
+    assert x.launches(1, shape.layers) == decode_extras
+    rw = rewriter_for(shape, tmp_path)
+    rep = mixed_report(rw)
+    assert rep.classes_agree and rep.n_runs == shape.layers
+    assert _lm_head_indices(rw) == [len(rw.base) - 1]
+    for piece, want in ((pre(1000), entries + prefill_extras),
+                        (dec(512), entries + decode_extras)):
+        assert len(build_iteration_kernels_tagged(rw, [piece], fuse_linear=False,
+                                                  extras=x)) == want
+
+
+def test_olmo2_normalises_after_each_sublayer_and_keeps_rope_in_fp32():
+    tagged = llama_template_labeled(TINY_OLMO, 1, 16)
+    labels = [lab for _e, lab in tagged]
+    q = [e[0] for e, _lab in tagged]
+    # the rotary block ends in fp32: no casts to bf16
+    assert labels[:7] == ["aten::copy_", "aten::bmm", "aten::cat", "aten::cos", "aten::mul",
+                          "aten::sin", "aten::mul"]
+    # the layer opens with q_proj, not a norm; q_norm multiplies by its weight in fp32
+    assert labels[7] == "aten::mm" and q[7]["dimN"] == 256
+    assert [(q[i]["op"], q[i]["prec"]) for i in (14, 15)] == [
+        ("pointwise_mul", "fp32"), ("typecast_to_bf16", "fp32")]
+    # RoPE writes fp32, then q and k are cast back to bf16 before attention
+    assert labels[25] == "aten::mm" and q[26]["prec"] == "fp32" and q[30]["prec"] == "fp32"
+    assert labels[36:39] == ["aten::copy_", "aten::copy_", "aten::bmm"]
+    # o_proj, its norm, then the residual add; the MLP, its norm, the add
+    assert labels[45] == "aten::mm" and labels[46] == "aten::copy_" and labels[54] == "aten::add"
+    assert labels[59] == "aten::mm" and labels[68] == "aten::add" and labels[69] == "aten::mm"
+
+
+def test_phi3_fuses_its_projections_and_copies_after_rope():
+    tagged = llama_template_labeled(TINY_PHI, 1, 16)
+    labels = [lab for _e, lab in tagged]
+    s = TINY_PHI
+    gemm_n = [e[0]["dimN"] for e, lab in tagged if lab == "aten::mm"]
+    assert gemm_n == [s.q_hidden + 2 * s.kv_hidden, s.hidden, 2 * s.intermediate,
+                      s.hidden] * s.layers + [s.vocab]
+    assert labels.count("aten::cat") == 1 + 4 * s.layers     # rotary; rotate_half + pass, q and k
+    assert labels.count("aten::silu") == s.layers
+
+
+def test_olmo2_and_phi4_configs_read_their_family():
+    class Olmo:
+        _name_or_path, model_type = "allenai/OLMo-2-1124-13B", "olmo2"
+        hidden_size, num_attention_heads, num_key_value_heads = 5120, 40, 40
+        intermediate_size, num_hidden_layers = 13824, 40
+        vocab_size, max_position_embeddings, tie_word_embeddings = 100352, 4096, False
+        attention_bias, rope_scaling = False, None
+
+    class Phi:
+        _name_or_path, model_type = "microsoft/phi-4", "phi3"
+        hidden_size, num_attention_heads, num_key_value_heads = 5120, 40, 10
+        intermediate_size, num_hidden_layers = 17920, 40
+        vocab_size, max_position_embeddings, tie_word_embeddings = 100352, 16384, False
+        attention_bias, rope_scaling, sliding_window, partial_rotary_factor = False, None, None, 1.0
+
+    assert LlamaShape.from_hf_config(Olmo()) == OLMO2_13B
+    assert LlamaShape.from_hf_config(Phi()) == PHI_4
+    for shape, billions in ((QWEN3_32B, 32.8), (OLMO2_7B, 7.3), (OLMO2_13B, 13.7),
+                            (PHI_4, 14.7)):
+        assert abs(shape.parameters() / 1e9 - billions) < 0.1, shape.name
+
+
+def test_configs_the_template_would_get_wrong_are_refused():
+    class Base:
+        _name_or_path = "x/y"
+        hidden_size, num_attention_heads, num_key_value_heads = 256, 4, 4
+        intermediate_size, num_hidden_layers = 688, 2
+        vocab_size, max_position_embeddings = 32000, 2048
+
+    class Qwen2(Base):
+        model_type = "qwen2"
+
+    class Biased(Base):
+        model_type, attention_bias = "llama", True
+
+    class PhiMini(Base):
+        model_type, partial_rotary_factor = "phi3", 0.75
+
+    class PhiWindow(Base):
+        model_type, sliding_window = "phi3", 2047
+
+    class DynamicRope(Base):
+        model_type, rope_scaling = "llama", {"rope_type": "dynamic", "factor": 2.0}
+
+    for cfg in (Qwen2, Biased, PhiMini, PhiWindow, DynamicRope):
+        with pytest.raises(ValueError):
+            LlamaShape.from_hf_config(cfg())

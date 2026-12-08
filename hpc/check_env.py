@@ -5,6 +5,7 @@ torch is never installed here: the overlay's own torch is kept.
 """
 
 import importlib
+import shlex
 import sys
 
 NEED = {                      # import name -> pip spec
@@ -14,7 +15,7 @@ NEED = {                      # import name -> pip spec
     'safetensors': 'safetensors',
     'pynvml': 'nvidia-ml-py',
     'numpy': 'numpy',
-    'pandas': 'pandas',
+    'pandas': 'pandas<3',     # pandas 3 breaks EnergAIzer's parser (GemmLikeParser.py:158)
     'matplotlib': 'matplotlib',
     'scipy': 'scipy',
     'sklearn': 'scikit-learn',
@@ -34,6 +35,9 @@ for mod, spec in NEED.items():
         if mod == 'transformers' and version != '4.57.6':
             print(f'transformers is {version}; these jobs want 4.57.6', file=sys.stderr)
             missing.append(spec)
+        elif mod == 'pandas' and int(version.split('.')[0]) >= 3:
+            print(f'pandas is {version}; EnergAIzer needs pandas<3', file=sys.stderr)
+            missing.append(spec)
         else:
             print(f'  ok  {mod} {version}', file=sys.stderr)
     except Exception as exc:
@@ -46,4 +50,4 @@ except Exception as exc:
     print(f'  !!  torch is not importable ({exc}); this overlay cannot run the jobs',
           file=sys.stderr)
     sys.exit(2)
-print(' '.join(missing))
+print(' '.join(shlex.quote(s) for s in missing))   # setup_env.sh pastes this into a shell line

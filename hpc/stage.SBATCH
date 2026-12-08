@@ -4,7 +4,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=03:00:00
+#SBATCH --time=04:00:00
 # One-time setup on a CPU node (needs internet): the Python overlay, EnergAIzer and its
 # tables, the model weights, the unit tests. Submit with:  bash hpc/run.sh stage
 # Safe to resubmit: finished parts are kept.
@@ -33,4 +33,4 @@ fi
   source /ext3/env.sh
   export PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1
   cd "$REPO_DIR"
-  exec python -u hpc/stage.py --art-dir "$ART_DIR" --models "${STAGE_MODELS:-gpt2,Qwen/Qwen3-14B}"'
+  exec python -u hpc/stage.py --art-dir "$ART_DIR" ${STAGE_MODELS:+--models "$STAGE_MODELS"}'

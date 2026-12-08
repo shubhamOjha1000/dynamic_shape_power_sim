@@ -2,7 +2,8 @@
 llama.py
 ========
 
-**LLaMA-family kernel templates (LLaMA, Qwen3), generated from the model's shape.**
+**LLaMA-family kernel templates (LLaMA, Qwen3, OLMo-2, Phi-3/Phi-4), generated
+from the model's shape.**
 
 The GPT-2 templates are EnergAIzer traces.  Tracing a 13-14B model the same way
 would need the full model at every anchor shape, and EnergAIzer's parser would
@@ -42,6 +43,28 @@ LLaMA-2-13B: 1,778 template entries + 130 extras = 1,908 kernels per prefill pas
 are a prediction from transformers' source; the Colab notebook checks them
 against the profiler.
 
+OTHER FAMILIES (`LlamaShape.family`, from the config's model_type; transformers 4.57.6)
+----------------------------------------------------------------------------------
+    olmo2   No norm before attention or the MLP: OLMo-2 normalises each sublayer's
+            output instead (post_attention_layernorm, post_feedforward_layernorm),
+            before the residual add.  Its RMSNorm multiplies by the weight in fp32
+            and casts after, and its QK-norm spans the whole q (k) width, not one
+            head.  RoPE stays in fp32: the rotary block skips the two casts to bf16,
+            the RoPE multiplies and add write fp32, and q and k are cast back to
+            bf16 at the end (+2 per layer).  Per layer 44 + 16 + 2 = 62, rotary 7.
+    phi3    One qkv_proj GEMM and one gate_up_proj GEMM (N = 2 x intermediate),
+            then SiLU on the gate half and the multiply.  Phi-3's RoPE ends with
+            torch.cat([rotated, pass-through]): the pass-through is empty when the
+            whole head rotates (Phi-4), but the cat still copies, +1 each for q and
+            k.  Per layer 44 - 2 - 1 + 2 = 43.
+
+    Qwen3-32B 3,858 entries (+330 extras prefill, +266 decode); OLMo-2-7B 2,000
+    (+106, +74); OLMo-2-13B 2,496 (+130, +90); Phi-4 1,738 (+210, +170).
+
+`from_hf_config` refuses what the template would get wrong: another model_type,
+biased projections, a sliding window or partial rotary on Phi-3, and RoPE types
+that recompute their frequencies every pass.
+
 FIELD CONVENTIONS
 -----------------
 Linear layers are written as GPT-2's are, `dimM = tokens`, so the query/key split
@@ -67,6 +90,10 @@ from .template import Entry
 #: EnergAIzer's elementwise tables start at 127 elements.
 _PER_TOKEN_FLOOR = 128
 
+#: The model_types this module has a template for.  "llama" and "qwen3" share
+#: one layout; Qwen3 differs only by `qk_norm`.
+FAMILIES = ("llama", "qwen3", "olmo2", "phi3")
+
 
 @dataclass(frozen=True)
 class LlamaShape:
@@ -74,7 +101,9 @@ class LlamaShape:
 
     head_size  the attention head width; 0 means hidden / heads (LLaMA). Qwen3
                sets it explicitly in its config.
-    qk_norm    True for Qwen3: an RMSNorm on q and on k, per head, before RoPE.
+    qk_norm    True for Qwen3 (an RMSNorm on q and on k, per head, before RoPE)
+               and OLMo-2 (the same over the whole q and k width).
+    family     the layout, one of `FAMILIES` (see the module docstring).
     """
 
     name: str = "llama-2-13b"
@@ -88,12 +117,17 @@ class LlamaShape:
     head_size: int = 0
     qk_norm: bool = False
     tied_embeddings: bool = False
+    family: str = "llama"
 
     def __post_init__(self):
         if self.heads % self.kv_heads:
             raise ValueError("heads must be a multiple of kv_heads")
         if not self.head_size and self.hidden % self.heads:
             raise ValueError("hidden must divide into heads when head_size is not given")
+        if self.family not in FAMILIES:
+            raise ValueError(f"family {self.family!r} is not one of {FAMILIES}")
+        if self.family == "olmo2" and not self.qk_norm:
+            raise ValueError("OLMo-2 always has QK-norm: set qk_norm=True")
 
     @property
     def head_dim(self) -> int:
@@ -110,7 +144,25 @@ class LlamaShape:
 
     @classmethod
     def from_hf_config(cls, cfg, name: Optional[str] = None) -> "LlamaShape":
-        """From a transformers `LlamaConfig` or `Qwen3Config`."""
+        """From a transformers `LlamaConfig`, `Qwen3Config`, `Olmo2Config` or
+        `Phi3Config` (Phi-4 is a Phi-3).  Raises ValueError for anything the
+        template would get wrong."""
+        family = getattr(cfg, "model_type", "") or "llama"
+        if family not in FAMILIES:
+            raise ValueError(f"no kernel template for model_type {family!r}; "
+                             f"llama.py has {', '.join(FAMILIES)}")
+        for flag in ("attention_bias", "mlp_bias"):
+            if getattr(cfg, flag, False):
+                raise ValueError(f"{flag}=True: the template has no bias kernels")
+        rope = getattr(cfg, "rope_scaling", None) or {}
+        if rope.get("rope_type", rope.get("type")) in ("dynamic", "longrope"):
+            raise ValueError("this RoPE type recomputes its frequencies every pass; "
+                             "the template does not have those kernels")
+        if family == "phi3":
+            if getattr(cfg, "sliding_window", None) is not None:
+                raise ValueError("Phi-3 with a sliding window builds another mask")
+            if float(getattr(cfg, "partial_rotary_factor", None) or 1.0) != 1.0:
+                raise ValueError("partial rotary (e.g. Phi-4-mini) is not in the template")
         heads = cfg.num_attention_heads
         return cls(name=name or str(getattr(cfg, "_name_or_path", "llama")).split("/")[-1].lower(),
                    hidden=cfg.hidden_size, heads=heads,
@@ -118,8 +170,9 @@ class LlamaShape:
                    intermediate=cfg.intermediate_size, layers=cfg.num_hidden_layers,
                    vocab=cfg.vocab_size, max_position=cfg.max_position_embeddings,
                    head_size=int(getattr(cfg, "head_dim", None) or 0),
-                   qk_norm=getattr(cfg, "model_type", "") == "qwen3",
-                   tied_embeddings=bool(getattr(cfg, "tie_word_embeddings", False)))
+                   qk_norm=family in ("qwen3", "olmo2"),
+                   tied_embeddings=bool(getattr(cfg, "tie_word_embeddings", False)),
+                   family=family)
 
     def model_config(self) -> ModelConfig:
         """The scheduler's view of the model: layers and KV bytes per token.
@@ -135,8 +188,9 @@ class LlamaShape:
     def parameters(self) -> int:
         """Weight count: embeddings, LM head, attention, MLP and norms."""
         h, qw, kv = self.hidden, self.q_hidden, self.kv_hidden
+        qk_norm_w = (qw + kv) if self.family == "olmo2" else 2 * self.head_dim
         layer = (h * qw + 2 * h * kv + qw * h + 3 * h * self.intermediate + 2 * h
-                 + (2 * self.head_dim if self.qk_norm else 0))
+                 + (qk_norm_w if self.qk_norm else 0))
         heads = 1 if self.tied_embeddings else 2
         return heads * self.vocab * h + self.layers * layer + h
 
@@ -149,7 +203,19 @@ LLAMA_2_7B = LlamaShape(name="llama-2-7b", hidden=4096, heads=32, kv_heads=32,
 LLAMA_2_13B = LlamaShape()
 QWEN3_14B = LlamaShape(name="qwen3-14b", hidden=5120, heads=40, kv_heads=8,
                        intermediate=17408, layers=40, vocab=151936, max_position=40960,
-                       head_size=128, qk_norm=True)
+                       head_size=128, qk_norm=True, family="qwen3")
+# From each model's config.json on the Hub (checked 2026-12-07).
+QWEN3_32B = LlamaShape(name="qwen3-32b", hidden=5120, heads=64, kv_heads=8,
+                       intermediate=25600, layers=64, vocab=151936, max_position=40960,
+                       head_size=128, qk_norm=True, family="qwen3")
+OLMO2_7B = LlamaShape(name="olmo-2-1124-7b", hidden=4096, heads=32, kv_heads=32,
+                      intermediate=11008, layers=32, vocab=100352, max_position=4096,
+                      qk_norm=True, family="olmo2")
+OLMO2_13B = LlamaShape(name="olmo-2-1124-13b", hidden=5120, heads=40, kv_heads=40,
+                       intermediate=13824, layers=40, vocab=100352, max_position=4096,
+                       qk_norm=True, family="olmo2")
+PHI_4 = LlamaShape(name="phi-4", hidden=5120, heads=40, kv_heads=10, intermediate=17920,
+                   layers=40, vocab=100352, max_position=16384, family="phi3")
 
 
 def _ew(n: int, op: str, prec: str = "bf16") -> Entry:
@@ -163,25 +229,39 @@ def _gemm(m: int, n: int, k: int, batch: int = 1, prec: str = "bf16") -> Entry:
             ("gemm", "tc" if tc else "cuda", f"{prec}_{prec}"))
 
 
-def _rmsnorm(n: int, h: int) -> List[Tuple[Entry, str]]:
+def _rmsnorm(n: int, h: int, weight_fp32: bool = False) -> List[Tuple[Entry, str]]:
+    """LLaMA: weight * x.to(bf16), the cast first.  OLMo-2 (`weight_fp32`):
+    (weight * x).to(bf16), the weight multiply in fp32, then the cast."""
     stat = n * _PER_TOKEN_FLOOR
-    return [(_ew(n * h, "typecast_to_fp32", "bf16"), "aten::copy_"),
-            (_ew(n * h, "unspecified_scalar", "fp32"), "aten::pow"),
-            (_ew(n * h, "scalar_add", "fp32"), "aten::mean"),
-            (_ew(stat, "scalar_add", "fp32"), "aten::add"),
-            (_ew(stat, "unspecified_scalar", "fp32"), "aten::rsqrt"),
-            (_ew(n * h, "pointwise_mul", "fp32"), "aten::mul"),
-            (_ew(n * h, "typecast_to_bf16", "fp32"), "aten::copy_"),
-            (_ew(n * h, "pointwise_mul", "bf16"), "aten::mul")]
+    out = [(_ew(n * h, "typecast_to_fp32", "bf16"), "aten::copy_"),
+           (_ew(n * h, "unspecified_scalar", "fp32"), "aten::pow"),
+           (_ew(n * h, "scalar_add", "fp32"), "aten::mean"),
+           (_ew(stat, "scalar_add", "fp32"), "aten::add"),
+           (_ew(stat, "unspecified_scalar", "fp32"), "aten::rsqrt"),
+           (_ew(n * h, "pointwise_mul", "fp32"), "aten::mul")]
+    if weight_fp32:
+        return out + [(_ew(n * h, "pointwise_mul", "fp32"), "aten::mul"),
+                      (_ew(n * h, "typecast_to_bf16", "fp32"), "aten::copy_")]
+    return out + [(_ew(n * h, "typecast_to_bf16", "fp32"), "aten::copy_"),
+                  (_ew(n * h, "pointwise_mul", "bf16"), "aten::mul")]
 
 
-def _rope(n: int, width: int) -> List[Tuple[Entry, str]]:
-    """q * cos + rotate_half(q) * sin, where rotate_half is cat(-x2, x1)."""
-    return [(_ew(n * width, "pointwise_mul"), "aten::mul"),
-            (_ew(n * width // 2, "scalar_mul"), "aten::neg"),
-            (_ew(n * width, "scalar_add"), "aten::cat"),
-            (_ew(n * width, "pointwise_mul"), "aten::mul"),
-            (_ew(n * width, "pointwise_add"), "aten::add")]
+def _rope(n: int, width: int, out_prec: str = "bf16",
+          pass_cat: bool = False) -> List[Tuple[Entry, str]]:
+    """q * cos + rotate_half(q) * sin, where rotate_half is cat(-x2, x1).
+
+    out_prec  "fp32" for OLMo-2, whose cos and sin stay fp32: the multiplies and
+              the add write fp32, while rotate_half still runs on bf16 q
+    pass_cat  Phi-3: torch.cat([rotated, pass-through]) at the end, one more copy
+    """
+    out = [(_ew(n * width, "pointwise_mul", out_prec), "aten::mul"),
+           (_ew(n * width // 2, "scalar_mul"), "aten::neg"),
+           (_ew(n * width, "scalar_add"), "aten::cat"),
+           (_ew(n * width, "pointwise_mul", out_prec), "aten::mul"),
+           (_ew(n * width, "pointwise_add", out_prec), "aten::add")]
+    if pass_cat:
+        out.append((_ew(n * width, "scalar_add"), "aten::cat"))
+    return out
 
 
 def llama_template_labeled(shape: LlamaShape, batch: int, seqlen: int
@@ -194,8 +274,13 @@ def llama_template_labeled(shape: LlamaShape, batch: int, seqlen: int
     b, s = batch, seqlen
     n = b * s
     h, qw, kv, d = shape.hidden, shape.q_hidden, shape.kv_hidden, shape.head_dim
+    inter = shape.intermediate
     scores = b * shape.heads * s * s
+    olmo, phi = shape.family == "olmo2", shape.family == "phi3"
     out: List[Tuple[Entry, str]] = []
+
+    def norm(width):
+        return _rmsnorm(n, width, weight_fp32=olmo)
 
     # Rotary embedding, computed once per pass in fp32 with autocast off.
     out += [(_ew(n * _PER_TOKEN_FLOOR, "scalar_add", "fp32"), "aten::copy_"),
@@ -204,21 +289,29 @@ def llama_template_labeled(shape: LlamaShape, batch: int, seqlen: int
             (_ew(n * d, "unspecified_scalar", "fp32"), "aten::cos"),
             (_ew(n * d, "scalar_mul", "fp32"), "aten::mul"),
             (_ew(n * d, "unspecified_scalar", "fp32"), "aten::sin"),
-            (_ew(n * d, "scalar_mul", "fp32"), "aten::mul"),
-            (_ew(n * d, "typecast_to_bf16", "fp32"), "aten::copy_"),
-            (_ew(n * d, "typecast_to_bf16", "fp32"), "aten::copy_")]
+            (_ew(n * d, "scalar_mul", "fp32"), "aten::mul")]
+    if not olmo:                   # OLMo-2 hands cos and sin on in fp32
+        out += [(_ew(n * d, "typecast_to_bf16", "fp32"), "aten::copy_"),
+                (_ew(n * d, "typecast_to_bf16", "fp32"), "aten::copy_")]
 
     for _ in range(shape.layers):
-        out += _rmsnorm(n, h)
-        if shape.qk_norm:          # Qwen3: q_proj, q_norm, k_proj, k_norm, v_proj
-            out += [(_gemm(n, qw, h), "aten::mm")] + _rmsnorm(n, qw)
-            out += [(_gemm(n, kv, h), "aten::mm")] + _rmsnorm(n, kv)
+        if not olmo:               # input_layernorm; OLMo-2 normalises after instead
+            out += norm(h)
+        if phi:                    # one fused qkv_proj
+            out += [(_gemm(n, qw + 2 * kv, h), "aten::mm")]
+        elif shape.qk_norm:        # Qwen3, OLMo-2: q_proj, q_norm, k_proj, k_norm, v_proj
+            out += [(_gemm(n, qw, h), "aten::mm")] + norm(qw)
+            out += [(_gemm(n, kv, h), "aten::mm")] + norm(kv)
             out += [(_gemm(n, kv, h), "aten::mm")]
         else:
             out += [(_gemm(n, qw, h), "aten::mm"),
                     (_gemm(n, kv, h), "aten::mm"),
                     (_gemm(n, kv, h), "aten::mm")]
-        out += _rope(n, qw) + _rope(n, kv)
+        rope_prec = "fp32" if olmo else "bf16"
+        out += _rope(n, qw, rope_prec, pass_cat=phi) + _rope(n, kv, rope_prec, pass_cat=phi)
+        if olmo:                   # return q_embed.to(bf16), k_embed.to(bf16)
+            out += [(_ew(n * qw, "typecast_to_bf16", "fp32"), "aten::copy_"),
+                    (_ew(n * kv, "typecast_to_bf16", "fp32"), "aten::copy_")]
         # The attention run: everything here reads the key axis.
         out += [(_gemm(s, s, d, batch=b * shape.heads), "aten::bmm"),
                 (_ew(scores, "scalar_mul"), "aten::mul"),
@@ -228,17 +321,28 @@ def llama_template_labeled(shape: LlamaShape, batch: int, seqlen: int
                   ("softmax", "fp32")), "aten::_softmax"),
                 (_ew(scores, "typecast_to_bf16", "fp32"), "aten::copy_"),
                 (_gemm(s, d, s, batch=b * shape.heads), "aten::bmm")]
-        out += [(_gemm(n, h, qw), "aten::mm"),
-                (_ew(n * h, "pointwise_add"), "aten::add")]
-        out += _rmsnorm(n, h)
-        out += [(_gemm(n, shape.intermediate, h), "aten::mm"),
-                (_ew(n * shape.intermediate, "silu"), "aten::silu"),
-                (_gemm(n, shape.intermediate, h), "aten::mm"),
-                (_ew(n * shape.intermediate, "pointwise_mul"), "aten::mul"),
-                (_gemm(n, h, shape.intermediate), "aten::mm"),
-                (_ew(n * h, "pointwise_add"), "aten::add")]
+        out += [(_gemm(n, h, qw), "aten::mm")]                      # o_proj
+        if olmo:
+            out += norm(h)                                          # post_attention_layernorm
+        out += [(_ew(n * h, "pointwise_add"), "aten::add")]         # residual
+        if not olmo:
+            out += norm(h)                                          # post_attention_layernorm
+        if phi:                    # gate_up_proj, chunk (a view), up * silu(gate), down
+            out += [(_gemm(n, 2 * inter, h), "aten::mm"),
+                    (_ew(n * inter, "silu"), "aten::silu"),
+                    (_ew(n * inter, "pointwise_mul"), "aten::mul"),
+                    (_gemm(n, h, inter), "aten::mm")]
+        else:
+            out += [(_gemm(n, inter, h), "aten::mm"),
+                    (_ew(n * inter, "silu"), "aten::silu"),
+                    (_gemm(n, inter, h), "aten::mm"),
+                    (_ew(n * inter, "pointwise_mul"), "aten::mul"),
+                    (_gemm(n, h, inter), "aten::mm")]
+        if olmo:
+            out += norm(h)                                          # post_feedforward_layernorm
+        out += [(_ew(n * h, "pointwise_add"), "aten::add")]         # residual
 
-    out += _rmsnorm(n, h)
+    out += norm(h)
     out.append((_gemm(n, shape.vocab, h), "aten::mm"))
     return out
 
@@ -249,7 +353,15 @@ def llama_template(shape: LlamaShape, batch: int, seqlen: int) -> List[Entry]:
 
 
 def n_template_entries(shape: LlamaShape) -> int:
-    return 9 + (44 + (16 if shape.qk_norm else 0)) * shape.layers + 9
+    """Counted independently of the generator, from the module docstring's table."""
+    olmo, phi = shape.family == "olmo2", shape.family == "phi3"
+    rotary = 7 if olmo else 9
+    per_layer = 44 + (16 if shape.qk_norm else 0)
+    if olmo:
+        per_layer += 2             # q and k cast back to bf16 after RoPE
+    if phi:
+        per_layer += -2 - 1 + 2    # fused qkv and gate_up GEMMs; a cat after each RoPE
+    return rotary + per_layer * shape.layers + 9
 
 
 def llama_extras(shape: LlamaShape):

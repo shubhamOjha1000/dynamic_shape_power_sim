@@ -9,7 +9,7 @@ Each notebook is split into two jobs:
 
 `run.sh` submits both and chains them with `--dependency=afterok`. Splitting them matters because EnergAIzer's pricing was most of the notebooks' run time and leaves the GPU idle, and Torch cancels GPU jobs that use too little of the GPU.
 
-Nothing here has been run yet. Expect to fix small things on the first pass.
+GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after it (Qwen3-32B, OLMo-2-7B, OLMo-2-13B, Phi-4) have not run yet. Expect small fixes on their first pass.
 
 ## Files
 
@@ -20,7 +20,7 @@ Nothing here has been run yet. Expect to fix small things on the first pass.
 | `stage.SBATCH`, `stage.py`, `setup_env.sh`, `check_env.py` | one-time setup on a CPU node: missing packages added to the overlay, EnergAIzer and its tables, model weights, unit tests |
 | `smoke.SBATCH`, `smoke.py` | a few minutes on an A100 that checks everything the real runs need |
 | `measure.SBATCH`, `simulate.SBATCH` | the two halves of a run |
-| `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps |
+| `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps. `qwen3_run.py` also runs Qwen3-32B, OLMo-2 and Phi-4: `$MODEL_ID` picks the checkpoint |
 | `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export) |
 
 ## Steps
@@ -32,7 +32,7 @@ cd ~/Desktop/AI_DC/Making_my_own_power_trace_sim/My_Code
 git add hpc && git commit -m "Torch sbatch jobs for the A100 validation" && git push origin extra-kernels
 ```
 
-**1 · On the Torch login node** (a `torch-login-*` prompt; never submit from inside a compute-node session): get the code and stage everything. This takes up to an hour if the 29.5 GB of Qwen3 weights are not in `/scratch/$USER/hf_cache` yet.
+**1 · On the Torch login node** (a `torch-login-*` prompt; never submit from inside a compute-node session): get the code and stage everything. By default this downloads all six models into `/scratch/$USER/hf_cache`, about 210 GB. OLMo-2 alone is about 84 GB because it is stored in fp32. Models already in the cache are skipped. To stage only some, run `STAGE_MODELS=Qwen/Qwen3-32B,microsoft/phi-4 bash hpc/run.sh stage`.
 
 The stage job does three things:
 - It adds what EnergAIzer and the simulator need to the existing overlay, `/scratch/$USER/power/power.ext3`, and keeps the overlay's own torch. This uses `--fakeroot`, so no other job may have the overlay open while it runs.
@@ -47,7 +47,7 @@ cd dynamic_shape_power_sim
 bash hpc/run.sh stage
 ```
 
-The log ends with `STAGE DONE`. To stage only GPT-2 first, run `STAGE_MODELS=gpt2 bash hpc/run.sh stage`.
+The log ends with `STAGE DONE`. Its offline check prints one line per model. For each LLM, that line gives its template layout and entry count; a model with no template fails the stage.
 
 GPU jobs ask for `--gres=gpu:1 --constraint=a100` with no partition, and land on `a100_tandon` (`ga*` nodes). Every job sets `HF_HOME=/scratch/$USER/hf_cache`, whatever the login shell has.
 
@@ -73,7 +73,25 @@ This prints the run folder, `/scratch/$USER/powersim/runs/gpt2_<time>/`. The res
 bash hpc/run.sh qwen3
 ```
 
-This writes `qwen3_sim_vs_real.zip` in its own run folder.
+This writes `qwen3-14b_sim_vs_real.zip` in its own run folder.
+
+**4b · The other LLMs.** Each mode below runs the same measure and simulate steps as Qwen3-14B. Each one gets its own run folder, `runs/<mode>_<time>/`, and zip, `<model>_sim_vs_real.zip`.
+
+| mode | checkpoint | bf16 on the GPU | template entries per pass (+ extras prefill / decode) | layout |
+|---|---|---|---|---|
+| `qwen3-32b` | Qwen/Qwen3-32B | 65.5 GB | 3,858 (+330 / +266) | Qwen3. The KV pool is ~10 GB, enough for these conditions. Its measure limit is 60 min, simulate 6 h |
+| `olmo2-7b` | allenai/OLMo-2-1124-7B | 14.6 GB | 2,000 (+106 / +74) | norms after each sublayer, RoPE in fp32, no GQA |
+| `olmo2-13b` | allenai/OLMo-2-1124-13B | 27.4 GB | 2,496 (+130 / +90) | same as OLMo-2-7B |
+| `phi4` | microsoft/phi-4 | 29.3 GB | 1,738 (+210 / +170) | fused qkv and gate_up GEMMs, one more `cat` after each RoPE |
+
+```bash
+bash hpc/run.sh qwen3-32b
+bash hpc/run.sh olmo2-7b
+bash hpc/run.sh olmo2-13b
+bash hpc/run.sh phi4
+```
+
+The template counts come from transformers 4.57.6's source and have not been checked on a GPU. The first thing to read in each simulate log is the kernel check, `real N kernels ... | every op matches` or `k ops differ: ...`, which compares them against the profiler. If ops differ, fix `dynshape/llama.py` and rerun only the CPU half with `bash hpc/run.sh simulate <run_dir>`.
 
 **5 · Bring the results back.** Download the zip with Open OnDemand's file browser, or copy it with `scp` from the Mac.
 
