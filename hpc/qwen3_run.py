@@ -1,8 +1,9 @@
 """
 Qwen3-14B on a Torch A100: notebooks/A100_Qwen3_14B_Colab.ipynb as two batch steps.
 The same steps run any model dynshape/llama.py has a template for: $MODEL_ID picks it
-(Qwen/Qwen3-32B, allenai/OLMo-2-1124-7B, allenai/OLMo-2-1124-13B, microsoft/phi-4), and
-hpc/run.sh sets it from the mode (qwen3, qwen3-32b, olmo2-7b, olmo2-13b, phi4).
+(Qwen/Qwen3-32B, allenai/OLMo-2-1124-7B, allenai/OLMo-2-1124-13B, microsoft/phi-4, and
+Qwen/Qwen3-8B, the model the energy test holds out), and hpc/run.sh sets it from the mode
+(qwen3, qwen3-32b, olmo2-7b, olmo2-13b, phi4, qwen3-8b).
 
     python hpc/qwen3_run.py measure  --run-dir DIR   # GPU job: kernel check, pass loops, real runs
     python hpc/qwen3_run.py simulate --run-dir DIR   # CPU job: EnergAIzer, simulator, outputs
@@ -82,7 +83,7 @@ def llm_templates(shape, extras_on):
 def sim_pass_ops(rw, xs, gee, lut_idle_w, labels, piece, unpriced=None):
     """The simulator's kernels for one pass: the op each stands for, EnergAIzer's time, its
     energy above EnergAIzer's idle floor (mJ), its kernel class as KernelTimeSwap sees it,
-    and for a GEMM its M, N, K (0 otherwise)."""
+    for a GEMM its M, N, K (0 otherwise), and EnergyModel's key, GB and GFLOP for it."""
     from dynshape.mixed import build_iteration_kernels_tagged
     rows, i = [], 0
     for (q, op), tag in build_iteration_kernels_tagged(rw, [piece], fuse_linear=False,
@@ -101,11 +102,13 @@ def sim_pass_ops(rw, xs, gee, lut_idle_w, labels, piece, unpriced=None):
                 unpriced[(op[0], type(exc).__name__)] += 1
             t_ms = dyn = np.nan
         gemm = bool(op) and op[0] == 'gemm'
+        ekey, gb, gflop = pc.entry_features(q, op)
         rows.append(dict(op=label, entry=name or op[0], ms=t_ms, dyn_mj=dyn,
                          kclass=pc._entry_class(q, op),
                          gemm_m=int(q.get('dimM', 0)) if gemm else 0,
                          gemm_n=int(q.get('dimN', 0)) if gemm else 0,
-                         gemm_k=int(q.get('dimK', 0)) if gemm else 0))
+                         gemm_k=int(q.get('dimK', 0)) if gemm else 0,
+                         ekey=ekey, gb=gb, gflop=gflop))
     return pd.DataFrame(rows)
 
 
@@ -263,6 +266,13 @@ def measure(args):
                                         sched_for, Executor, MC, nvml, settings['MAX_RUN_S'],
                                         settings['TARGET_MHZ'], checkpoint=checkpoint)
     pc.save_measurements(args.run_dir, payload)
+    try:                                                   # the floor again, the card now warm
+        payload['idle_after'] = pc.idle_after(nvml)
+        print(f"idle floor: {clk['idle_w']:.2f} W at the start ({clk.get('idle_temp_c', np.nan):.0f} C), "
+              f"{payload['idle_after']['idle_w']:.2f} W after the runs")
+        pc.save_measurements(args.run_dir, payload)
+    except Exception as exc:
+        print(f'idle floor after the runs not measured ({type(exc).__name__}: {exc})')
     pc.banner('MEASURE DONE -- the simulate job takes it from here')
 
 
@@ -313,10 +323,18 @@ def simulate(args):
     OPCHECK, KTOTALS = [], []
     if args.real_kernel_times and args.kernel_time_factors:
         raise SystemExit('use REAL_KERNEL_TIMES=1 or KERNEL_TIME_FACTORS=..., not both')
+    # ENERGY_MODEL=<csv>: every kernel's energy from the card's microbenchmarks (energy_fit.py)
+    ENERGY = pc.EnergyModel.from_csv(args.energy_model) if args.energy_model else None
     if args.kernel_time_factors:          # factors fitted elsewhere (hpc/calibrate.py)
         SWAP = pc.KernelTimeSwap.from_csv(args.kernel_time_factors)
     else:                                 # factors from this run's own kernel check
-        SWAP = pc.KernelTimeSwap() if args.real_kernel_times else None
+        SWAP = (pc.KernelTimeSwap() if args.real_kernel_times or ENERGY is not None
+                else None)
+    if SWAP is not None:
+        SWAP.energy = ENERGY
+    HOST_WAIT_W = settings['HOST_WAIT_W']
+    if ENERGY is not None and np.isfinite(ENERGY.host_wait_w):
+        HOST_WAIT_W = ENERGY.host_wait_w  # measured on the card by the gap test
     for c in m['opcheck_raw']:
         t0 = time.time()
         r = c['ops']
@@ -345,22 +363,33 @@ def simulate(args):
     pc.show(KTOTALS, digits=2)
     print(f'entries EnergAIzer could not price: {dict(unpriced) or "none"}')
     if SWAP is not None:
-        src = (f'from {args.kernel_time_factors}' if args.kernel_time_factors
-               else 'from this run\'s profiler')
-        pc.banner(f'DIAGNOSTIC RUN: kernel times corrected {src}, energies from EnergAIzer')
+        src = (f'kernel times corrected from {args.kernel_time_factors}'
+               if args.kernel_time_factors else
+               'kernel times corrected from this run\'s profiler' if args.real_kernel_times
+               else 'EnergAIzer\'s kernel times')
+        esrc = (f'energies from the card model {ENERGY.source}' if ENERGY is not None
+                else 'energies from EnergAIzer')
+        pc.banner(f'DIAGNOSTIC RUN: {src}, {esrc}')
+        if ENERGY is not None:
+            print('Every simulated kernel\'s energy above idle = e0 + mj_per_gb x GB + mj_per_gflop x '
+                  'GFLOP + mj_per_ms x roofline ms, per kernel class, fitted to microbenchmarks '
+                  f'of an A100 like this one (hpc/energy_fit.py). Power while the GPU waits for '
+                  f'the CPU: {HOST_WAIT_W:.2f} W above idle (was {settings["HOST_WAIT_W"]} W).')
+            pc.show(ENERGY.table, digits=4)
         if SWAP.overhead_ms or SWAP.floor_ms:
             print(f'Every simulated kernel takes {1000 * SWAP.floor_ms:.2f} us + time_factor x '
                   f'max(EnergAIzer time - {1000 * SWAP.overhead_ms:.2f} us, 0) and keeps its '
                   'energy above idle (applied from the simulation below on; sections 5-6 are '
                   'unchanged).')
-        else:
+        elif args.real_kernel_times:
             print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one '
                   'real pass. Every simulated kernel gets its time x factor and keeps its energy '
                   'above idle (applied from the simulation below on; sections 5-6 are unchanged).')
-        if SWAP.gemm_mj_per_gb > 0:
+        if SWAP.gemm_mj_per_gb > 0 and ENERGY is None:
             print(f'Energy patch: a decode GEMM EnergAIzer prices below {SWAP.broken_w:.0f} W '
                   f'above idle gets {SWAP.gemm_mj_per_gb:.1f} mJ per GB of its weights.')
-        pc.show(SWAP.table, digits=3)
+        if SWAP.rows:
+            pc.show(SWAP.table, digits=3)
 
     # ---- section 6, CPU half: the simulator's energy for the same passes
     pc.banner('One pass at a time: measured energy vs the simulator')
@@ -368,19 +397,24 @@ def simulate(args):
     for p in m['pass_raw']:
         s = sim_ops(piece_of(p['kind'], p['tokens'], p['ctx']))
         measured = p['board_mj_per_pass'] - IDLE_W * p['ms_per_pass']
-        waiting = settings['HOST_WAIT_W'] * max(0.0, p['ms_per_pass'] - p['real_gpu_ms'])
+        waiting = HOST_WAIT_W * max(0.0, p['ms_per_pass'] - p['real_gpu_ms'])
+        model_mj = ENERGY.frame_mj(s) if ENERGY is not None else np.nan
         rows.append(dict(case=p['case'], passes=p['passes'], ms_per_pass=p['ms_per_pass'],
                          real_gpu_ms=p['real_gpu_ms'], energaizer_ms=float(s.ms.sum()),
                          measured_mj=measured, waiting_mj=waiting, gpu_work_mj=measured - waiting,
-                         sim_mj=float(s.dyn_mj.sum()), w_above_idle=measured / p['ms_per_pass'],
-                         sm_mhz=p['sm_mhz']))
+                         sim_mj=float(s.dyn_mj.sum()), sim_model_mj=model_mj,
+                         w_above_idle=measured / p['ms_per_pass'], sm_mhz=p['sm_mhz'],
+                         temp_c=p.get('temp_c', np.nan)))
+        card = (f" | card model {model_mj:9.1f} mJ ({100 * (model_mj / (measured - waiting) - 1):+.0f}%)"
+                if ENERGY is not None else '')
         print(f"{p['case']:13s} {p['ms_per_pass']:8.2f} ms/pass ({p['real_gpu_ms']:7.2f} GPU ms) | "
               f"real GPU work {measured - waiting:9.1f} mJ | simulator {s.dyn_mj.sum():9.1f} mJ "
-              f"({100 * (s.dyn_mj.sum() / (measured - waiting) - 1):+.0f}%) | "
+              f"({100 * (s.dyn_mj.sum() / (measured - waiting) - 1):+.0f}%){card} | "
               f"{p['sm_mhz']:.0f} MHz")
     PASSCHECK = pd.DataFrame(rows).set_index('case') if rows else pd.DataFrame()
     if len(PASSCHECK):
         PASSCHECK['err_pct'] = 100 * (PASSCHECK.sim_mj / PASSCHECK.gpu_work_mj - 1)
+        PASSCHECK['err_model_pct'] = 100 * (PASSCHECK.sim_model_mj / PASSCHECK.gpu_work_mj - 1)
         PASSCHECK['time_ratio_real_over_energaizer'] = \
             PASSCHECK.real_gpu_ms / PASSCHECK.energaizer_ms
         pc.show(PASSCHECK, digits=2)
@@ -391,13 +425,14 @@ def simulate(args):
     pc.show(TRAFFIC, 'traffic', digits=2)
     print(f"KV pool: {m['kv_blocks']:,} blocks of 16 ({m['mem_free_gb']:.1f} GB free of "
           f"{m['mem_total_gb']:.1f} GB after loading)")
-    HOST, HOSTDATA = pc.fit_host(m['real_runs'], RUN, settings['HOST_TIME'],
-                                 settings['HOST_WAIT_W'])
+    HOST, HOSTDATA = pc.fit_host(m['real_runs'], RUN, settings['HOST_TIME'], HOST_WAIT_W)
     FLOOR, FLOORS = pc.idle_floors(m['real_runs'], RUN, IDLE_W, m['have_energy'])
     if args.kernel_time_factors:
         suffix = '_factors_' + os.path.splitext(os.path.basename(args.kernel_time_factors))[0]
     else:
-        suffix = '_real_kernel_times' if SWAP is not None else ''
+        suffix = '_real_kernel_times' if args.real_kernel_times else ''
+    if ENERGY is not None:
+        suffix += '_energy_' + os.path.splitext(os.path.basename(args.energy_model))[0]
     OUT = os.path.join(args.run_dir, 'compare_out' + suffix)
     os.makedirs(OUT, exist_ok=True)
     if SWAP is not None:
@@ -409,8 +444,9 @@ def simulate(args):
         have_energy=m['have_energy'], sched_for=sched_for, make_traffic=make_traffic,
         engine_kwargs={'model': MC}, bucketing=bucketing, OUT=OUT, run_dir=args.run_dir,
         SIM_LABEL=('simulator, factors from file' if args.kernel_time_factors
-                   else 'simulator, profiler kernel times' if SWAP is not None
-                   else 'simulator, its own clock'))
+                   else 'simulator, profiler kernel times' if args.real_kernel_times
+                   else 'simulator, its own clock')
+        + (', card energy model' if ENERGY is not None else ''))
     SUMMARY, SIM, REAL_TR, PRED_TR, STEPS = pc.compare(S)
     SERIES, CORR = pc.plot_all(S, SUMMARY, SIM, REAL_TR, PRED_TR, STEPS)
 
@@ -421,7 +457,8 @@ def simulate(args):
               ('host_fit_steps.csv', HOSTDATA, False),
               ('clock_idle.csv', clk['idle_df'], False), ('clock_load.csv', clk['load_df'], False),
               ('clock_after_load.csv', clk['decay_df'], False),
-              ('kernel_time_factors.csv', SWAP.table if SWAP is not None else None, False)]
+              ('kernel_time_factors.csv', SWAP.table if SWAP is not None else None, False),
+              ('energy_model.csv', ENERGY.table if ENERGY is not None else None, False)]
     settings_row = {
         'conditions': ','.join(RUN), 'repeats': settings['REPEATS'], 'bucket': settings['BUCKET'],
         'extras': XS.name if XS is not None else 'off',
@@ -435,8 +472,14 @@ def simulate(args):
         'idle_w_at_target_clock': clk['warm_idle_w'],
         'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S'],
         'kernel_times': (f'factors from {args.kernel_time_factors}' if args.kernel_time_factors
-                         else 'profiler, per class (diagnostic)' if SWAP is not None
-                         else 'EnergAIzer')}
+                         else 'profiler, per class (diagnostic)' if args.real_kernel_times
+                         else 'EnergAIzer'),
+        'energies': (f'card model from {args.energy_model}' if ENERGY is not None
+                     else 'EnergAIzer with the GEMM patch'
+                     if SWAP is not None and SWAP.gemm_mj_per_gb > 0 else 'EnergAIzer'),
+        'host_wait_w': HOST_WAIT_W,
+        'idle_w_after': (m.get('idle_after') or {}).get('idle_w', np.nan),
+        'idle_temp_c': clk.get('idle_temp_c', np.nan)}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
               f'{SHAPE.name}_sim_vs_real{suffix}.zip')
     pc.headline(SUMMARY, CORR)

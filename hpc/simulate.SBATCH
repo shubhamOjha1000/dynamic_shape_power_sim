@@ -23,6 +23,8 @@ ARGS=(simulate --run-dir "$RUN_DIR" --art-dir "$ART_DIR")
 if [ "${REAL_KERNEL_TIMES:-0}" = 1 ]; then ARGS+=(--real-kernel-times); fi
 # KERNEL_TIME_FACTORS=<csv>: the same correction with factors from hpc/calibrate.py
 if [ -n "${KERNEL_TIME_FACTORS:-}" ]; then ARGS+=(--kernel-time-factors "$KERNEL_TIME_FACTORS"); fi
+# ENERGY_MODEL=<csv>: every kernel's energy from the card model of hpc/energy_fit.py
+if [ -n "${ENERGY_MODEL:-}" ]; then ARGS+=(--energy-model "$ENERGY_MODEL"); fi
 
 "$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
   source /ext3/env.sh

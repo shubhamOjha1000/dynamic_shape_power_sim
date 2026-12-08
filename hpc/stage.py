@@ -12,6 +12,8 @@ One-time staging on /scratch, run by hpc/stage.SBATCH on a CPU node with interne
 
 Safe to rerun: whatever is already there is kept. Written by hand and not run before
 its first use on Torch.
+
+--weights-only (hpc/fetch.SBATCH): steps 2 and 4 only, for a model added later.
 """
 
 import argparse
@@ -55,6 +57,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--art-dir', required=True)
     p.add_argument('--models', default=MODELS)
+    p.add_argument('--weights-only', action='store_true',
+                   help='download and check weights only: no EnergAIzer, no unit tests')
     a = p.parse_args()
     pc.enter_repo()
     failed = []
@@ -71,18 +75,21 @@ def main():
     print(f"  git commit       {pc.git_commit(pc.REPO_DIR)}")
     print(f"  HF_HOME          {os.environ.get('HF_HOME')}")
 
-    pc.banner("EnergAIzer's checkout and tables")
-    try:
-        from dynshape.energaizer import clone_artifact, download_lut, lut_status, locate_artifact
-        root = clone_artifact(a.art_dir)
-        download_lut(root)
-        st = lut_status(locate_artifact(root))
-        if not st['complete']:
-            raise RuntimeError(f"missing {len(st['missing'])} tables: {st['missing'][:4]}")
-        print(f"tables complete: {len(st['present'])} files, {st['total_mb']:.0f} MB in {st['lut_dir']}")
-    except Exception as exc:
-        print(f'FAILED: {type(exc).__name__}: {exc}')
-        failed.append('EnergAIzer tables')
+    if not a.weights_only:
+        pc.banner("EnergAIzer's checkout and tables")
+        try:
+            from dynshape.energaizer import (clone_artifact, download_lut, lut_status,
+                                             locate_artifact)
+            root = clone_artifact(a.art_dir)
+            download_lut(root)
+            st = lut_status(locate_artifact(root))
+            if not st['complete']:
+                raise RuntimeError(f"missing {len(st['missing'])} tables: {st['missing'][:4]}")
+            print(f"tables complete: {len(st['present'])} files, {st['total_mb']:.0f} MB in "
+                  f"{st['lut_dir']}")
+        except Exception as exc:
+            print(f'FAILED: {type(exc).__name__}: {exc}')
+            failed.append('EnergAIzer tables')
 
     pc.banner('Model weights')
     from huggingface_hub import snapshot_download
@@ -103,9 +110,10 @@ def main():
             print(f'{mid}: FAILED {type(exc).__name__}: {exc}')
             failed.append(f'download {mid}')
 
-    pc.banner('Unit tests (CPU)')
-    if not pc.run_unit_tests(['tests/test_extras.py', 'tests/test_llama.py']):
-        failed.append('unit tests')
+    if not a.weights_only:
+        pc.banner('Unit tests (CPU)')
+        if not pc.run_unit_tests(['tests/test_extras.py', 'tests/test_llama.py']):
+            failed.append('unit tests')
 
     pc.banner('Offline check')
     r = subprocess.run([sys.executable, '-c', OFFLINE_CHECK, *models],
@@ -115,7 +123,8 @@ def main():
     if r.returncode != 0:
         failed.append('offline config load / template check')
 
-    pc.banner('STAGE DONE' if not failed else 'STAGE FAILED: ' + '; '.join(failed))
+    what = 'FETCH' if a.weights_only else 'STAGE'
+    pc.banner(f'{what} DONE' if not failed else f'{what} FAILED: ' + '; '.join(failed))
     sys.exit(1 if failed else 0)
 
 

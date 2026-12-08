@@ -94,6 +94,10 @@ def parse_args(doc):
                    help='simulate only, qwen3_run.py: kernel times corrected with a CSV from '
                         'hpc/calibrate.py (kind, kernel_class, time_factor, and optionally '
                         'overhead_ms, floor_ms)')
+    p.add_argument('--energy-model', default='',
+                   help='simulate only, qwen3_run.py: each kernel\'s energy above idle from a CSV '
+                        'of hpc/energy_fit.py (energy_card.csv or energy_loo_<model>.csv) instead '
+                        'of EnergAIzer\'s; combines with --kernel-time-factors')
     a = p.parse_args()
     a.run_dir = os.path.abspath(a.run_dir)
     os.makedirs(os.path.join(a.run_dir, 'tmp'), exist_ok=True)
@@ -308,9 +312,21 @@ class Nvml:
     def energy_j(self):
         return self.pynvml.nvmlDeviceGetTotalEnergyConsumption(self.handle) / 1000.0   # mJ -> J
 
+    def temp_c(self):
+        """GPU die temperature, NaN if NVML will not say (a missing reading never stops a run)."""
+        try:
+            return float(self.pynvml.nvmlDeviceGetTemperature(self.handle,
+                                                              self.pynvml.NVML_TEMPERATURE_GPU))
+        except Exception:
+            return float('nan')
+
 
 class NvmlSampler:
-    """Board power, the cumulative energy counter and the SM clock, every interval_s."""
+    """Board power, the cumulative energy counter, the SM clock and the GPU temperature,
+    every interval_s. (temp_c was added in Dec 2026; older measure.pkl files have no such
+    column.)"""
+
+    COLUMNS = ['t_s', 'power_w', 'energy_j', 'sm_mhz', 'temp_c']
 
     def __init__(self, nvml, interval_s=0.01):
         self.nvml = nvml
@@ -325,9 +341,10 @@ class NvmlSampler:
                 p = nv.nvmlDeviceGetPowerUsage(h) / 1000.0
                 e = self.nvml.energy_j() if self.nvml.have_energy else np.nan
                 c = nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM)
-                self.rows.append((t, p, e, c))
             except nv.NVMLError:
                 self.errors += 1
+            else:
+                self.rows.append((t, p, e, c, self.nvml.temp_c()))
             self._stop.wait(self.interval_s)
 
     def start(self):
@@ -341,7 +358,7 @@ class NvmlSampler:
     def stop(self):
         self._stop.set()
         self._thread.join(2.0)
-        df = pd.DataFrame(self.rows, columns=['t_s', 'power_w', 'energy_j', 'sm_mhz'])
+        df = pd.DataFrame(self.rows, columns=self.COLUMNS)
         if df.empty:
             raise RuntimeError(f'NVML returned no samples ({self.errors} errors)')
         df['energy_j'] -= df['energy_j'].iloc[0]
@@ -375,8 +392,9 @@ def idle_and_clock(nvml, target_mhz, require=True, idle_s=30.0, decay_s=10.0):
     idle_df = smp.stop()
     idle_w = float(idle_df.power_w.median())
     idle_mhz = float(idle_df.sm_mhz.median())
+    idle_temp_c = float(idle_df.temp_c.median()) if 'temp_c' in idle_df else float('nan')
     print(f'idle           : {idle_w:.2f} W median over {idle_s:.0f} s, SM clock '
-          f'{idle_mhz:.0f} MHz (CUDA context live)')
+          f'{idle_mhz:.0f} MHz (CUDA context live), GPU at {idle_temp_c:.0f} C')
     if abs(idle_mhz - target_mhz) > 15:
         print(f'NOTE: idle clock {idle_mhz:.0f} MHz, not {target_mhz}: this idle floor is from a '
               'different power state than the runs; trust idle_w_in_run over idle_w_start.')
@@ -425,7 +443,23 @@ def idle_and_clock(nvml, target_mhz, require=True, idle_s=30.0, decay_s=10.0):
         print(f'CLOCK OK: {target_mhz} MHz under load')
     sys.stdout.flush()
     return dict(idle_w=idle_w, idle_mhz=idle_mhz, load_mhz=load_mhz, warm_idle_w=warm_idle_w,
-                idle_df=idle_df, load_df=load_df, decay_df=decay_df)
+                idle_temp_c=idle_temp_c, idle_df=idle_df, load_df=load_df, decay_df=decay_df)
+
+
+def idle_after(nvml, seconds=20.0):
+    """The idle floor again, at the end of a measure job, with the GPU temperature: a card
+    that has worked for minutes is warmer, and leaks more, than at the start."""
+    import torch
+    torch.cuda.synchronize()
+    time.sleep(2.0)
+    smp = NvmlSampler(nvml, 0.02).start()
+    time.sleep(seconds)
+    df = smp.stop()
+    out = dict(idle_w=float(df.power_w.median()), idle_mhz=float(df.sm_mhz.median()),
+               idle_temp_c=float(df.temp_c.median()), seconds=seconds)
+    print(f"idle after the runs: {out['idle_w']:.2f} W at {out['idle_mhz']:.0f} MHz, GPU at "
+          f"{out['idle_temp_c']:.0f} C", flush=True)
+    return out
 
 
 # ============================================================================ GPU timing helpers
@@ -574,7 +608,8 @@ def steady(fn, nvml, seconds, warm_s=3.0):
     joules = float(np.interp(b, t, e) - np.interp(a, t, e))
     mid = nv[(nv.t_s >= a) & (nv.t_s <= b)]
     return dict(passes=n, ms_per_pass=1000.0 * (b - a) / n, board_mj_per_pass=1000.0 * joules / n,
-                sm_mhz=float(mid.sm_mhz.median()))
+                sm_mhz=float(mid.sm_mhz.median()),
+                temp_c=float(mid.temp_c.median()) if 'temp_c' in mid else float('nan'))
 
 
 # ============================================================================ traffic and real runs
@@ -818,6 +853,118 @@ def _entry_class(q, op):
     return 'elementwise'
 
 
+PREC_BYTES = {'bf16': 2, 'fp16': 2, 'fp32': 4}
+
+
+def entry_features(q, op):
+    """(energy key, GB moved, GFLOP) of one simulator entry: the inputs of EnergyModel.
+    hpc/energy_bench.py computes its points' features with this same function.
+
+    key    mm, bmm or softmax (as _entry_class), or elementwise:<op> (EnergyModel falls back
+           to the elementwise row when that op has no fit of its own)
+    GB     a GEMM reads A and B and writes C once, batch x (M K + K N + M N) elements;
+           softmax reads and writes batch x dim; an elementwise kernel moves 6 bytes per
+           element for a cast (bf16 <-> fp32), 3 elements for a two-input op (pointwise_*)
+           and 2 for the rest (one in, one out)
+    GFLOP  2 x batch x M x N x K for a GEMM, 0 otherwise"""
+    kind = op[0] if op else ''
+    if kind == 'gemm':
+        b, m = float(q.get('batch', 1)), float(q.get('dimM', 0))
+        n, k = float(q.get('dimN', 0)), float(q.get('dimK', 0))
+        w = PREC_BYTES.get(str(q.get('precM', 'bf16')), 2)
+        return _entry_class(q, op), b * (m * k + k * n + m * n) * w / 1e9, 2.0 * b * m * n * k / 1e9
+    if kind.startswith('softmax'):
+        w = PREC_BYTES.get(str(q.get('prec', 'fp32')), 4)
+        return 'softmax', 2.0 * float(q.get('batch', 1)) * float(q.get('dim', 0)) * w / 1e9, 0.0
+    eop = str(q.get('op', kind or 'elementwise'))
+    w = PREC_BYTES.get(str(q.get('prec', 'bf16')), 2)
+    per = 6.0 if eop.startswith('typecast') else 3.0 * w if eop.startswith('pointwise') else 2.0 * w
+    return f'elementwise:{eop}', float(q.get('dim', 0)) * per / 1e9, 0.0
+
+
+class EnergyModel:
+    """Each kernel's energy above idle from microbenchmarks of this card (hpc/energy_bench.py,
+    fitted by hpc/energy_fit.py), in place of EnergAIzer's:
+
+        mJ = e0 + mj_per_gb x GB + mj_per_gflop x GFLOP + mj_per_ms x t_roof
+        t_roof (ms) = max(GB / roof_gb_per_ms, GFLOP / roof_gflop_per_ms)
+
+    GB and GFLOP come from entry_features. e0 is a cost per launch. The t_roof term is power
+    drawn for as long as the kernel runs whatever it does (the fit sets it to 0 unless it
+    predicts held-out prompt sizes better). One CSV row per key: mm, bmm, softmax,
+    elementwise, and elementwise:<op> for ops measured on their own. A kernel whose key has no
+    row keeps EnergAIzer's energy. The CSV also carries host_wait_w, the power above idle while
+    the GPU waits for the CPU (the bench's gap test)."""
+
+    COLUMNS = ('kernel_class', 'e0_mj', 'mj_per_gb', 'mj_per_gflop')
+    OPTIONAL = ('mj_per_ms', 'roof_gb_per_ms', 'roof_gflop_per_ms')
+
+    def __init__(self, coef, host_wait_w=float('nan'), source='', rows=None):
+        self.coef = dict(coef)          # key -> (e0, a, b, p, roof GB/ms, roof GFLOP/ms)
+        self.host_wait_w = float(host_wait_w)
+        self.source = source
+        self.rows = rows if rows is not None else pd.DataFrame()
+
+    @classmethod
+    def from_csv(cls, path):
+        df = pd.read_csv(path)
+        missing = set(cls.COLUMNS) - set(df.columns)
+        if missing:
+            raise SystemExit(f'{path} has no column(s) {sorted(missing)}: not a file from '
+                             'hpc/energy_fit.py')
+        coef = {}
+        for r in df.to_dict('records'):
+            opt = tuple(float(r[c]) if c in r and pd.notna(r[c]) else 0.0 for c in cls.OPTIONAL)
+            coef[str(r['kernel_class'])] = tuple(float(r[c]) for c in cls.COLUMNS[1:]) + opt
+        hw = float('nan')
+        if 'host_wait_w' in df.columns and df.host_wait_w.notna().any():
+            hw = float(df.host_wait_w.dropna().iloc[0])
+        return cls(coef, hw, os.path.basename(path), df)
+
+    def lookup(self, key):
+        c = self.coef.get(key)
+        return c if c is not None else self.coef.get(str(key).split(':')[0])
+
+    def mj(self, key, gb, gflop):
+        """Energy above idle (mJ) for these features, None if the key has no row."""
+        c = self.lookup(key)
+        if c is None:
+            return None
+        e0, a, b, p, bw, fl = c
+        t = 0.0
+        if p > 0:
+            t = max(gb / bw if bw > 0 else 0.0, gflop / fl if fl > 0 else 0.0)
+        return e0 + a * gb + b * gflop + p * t
+
+    def dyn_mj(self, q, op):
+        return self.mj(*entry_features(q, op))
+
+    def frame_by_row(self, df):
+        """Per row of a sim_pass_ops frame (ekey, gb, gflop, dyn_mj): the model's mJ, or the
+        row's own dyn_mj (EnergAIzer's) where the key has no fit."""
+        out = []
+        for key, gb, gf, d in zip(df.ekey, df.gb, df.gflop, df.dyn_mj):
+            v = self.mj(key, float(gb), float(gf))
+            out.append(v if v is not None else (0.0 if pd.isna(d) else float(d)))
+        return pd.Series(out, index=df.index, dtype=float)
+
+    def frame_mj(self, df):
+        return float(self.frame_by_row(df).sum())
+
+    @property
+    def table(self):
+        return self.rows
+
+
+def _has_measured_price(extras, tag):
+    """True for an extra kernel that engine.price_kernel prices from a measurement."""
+    name = tag.partition('+')[2]
+    if not name or extras is None:
+        return False
+    x = extras.kernel(name)
+    return x is not None and getattr(x, 'price', None) is not None
+
+
 class KernelTimeSwap:
     """The simulator with corrected kernel times and EnergAIzer's energies above idle.
 
@@ -846,6 +993,9 @@ class KernelTimeSwap:
       decode GEMM shapes at about its idle power, so they get no energy above idle
       (OLMo-2-7B's 4096 x 4096, a third of its weights). A decode-sized GEMM (M <= 16)
       priced below broken_w above idle gets its weights' GB x gemm_mj_per_gb instead.
+    * energy (an EnergyModel, set by the caller): every kernel's energy above idle from the
+      card's microbenchmarks instead of EnergAIzer's (and the patch above is then unused).
+      Extras with a measured price keep it. Times are unaffected.
     """
 
     CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
@@ -856,6 +1006,7 @@ class KernelTimeSwap:
         self.rows, self.factor = [], {}
         self.overhead_ms, self.floor_ms = float(overhead_ms), float(floor_ms)
         self.gemm_mj_per_gb, self.broken_w = float(gemm_mj_per_gb), float(broken_w)
+        self.energy = None
 
     def add(self, kind, case, table):
         """table: one kernel-check case, indexed by op label, with real_gpu_ms and
@@ -923,8 +1074,10 @@ class KernelTimeSwap:
         import dynshape.engine as eng
         if getattr(eng.price_kernel, 'time_swap', False):
             raise RuntimeError('KernelTimeSwap is already installed')
+        if not self.factor:
+            print('kernel times: EnergAIzer\'s (no time factors)')
         for kind in ('prefill', 'decode'):
-            if not any(k == kind for k, _c in self.factor):
+            if self.factor and not any(k == kind for k, _c in self.factor):
                 print(f'NOTE: no kernel check for {kind} passes; their times stay EnergAIzer\'s')
         orig, swap = eng.price_kernel, self
 
@@ -934,7 +1087,12 @@ class KernelTimeSwap:
             cls = _entry_class(q, op)
             t2 = max(float(swap.kernel_ms(kind, cls, t_ms)), 1e-4)
             dyn_j = e_j - idle_w * t_ms / 1000.0                     # energy above idle, kept
-            if swap.gemm_mj_per_gb > 0 and cls == 'mm':
+            model_mj = None
+            if swap.energy is not None and not _has_measured_price(extras, tag):
+                model_mj = swap.energy.dyn_mj(q, op)
+            if model_mj is not None:                                 # the card's own model
+                dyn_j = model_mj / 1000.0
+            elif swap.gemm_mj_per_gb > 0 and cls == 'mm':
                 dyn_j = float(swap.dyn_mj(cls, q.get('dimM', 0), q.get('dimN', 0),
                                           q.get('dimK', 0), t_ms, 1000.0 * dyn_j)) / 1000.0
             e2 = dyn_j + idle_w * t2 / 1000.0
@@ -1015,6 +1173,8 @@ def compare(S):
 
     S needs: RUN, REAL_RUNS, rw, gee, XS, IDLE_W, LUT_IDLE_W, HOST, FLOOR, have_energy,
     sched_for, make_traffic, engine_kwargs, bucketing.
+    "Same steps" prices each real step's kernels, and (as the engine does on its own clock)
+    charges HOST['host_wait_w'] above idle for the part of the real step they do not fill.
     Returns (SUMMARY, SIM, REAL_TR, PRED_TR, STEPS)."""
     from dynshape import (EngineConfig, EngineTrace, IterationRecord, Segment, run_engine,
                           kernel_work, WORK_FIELDS, iteration_token_shapes, Piece)
@@ -1023,6 +1183,7 @@ def compare(S):
 
     banner('Simulate each condition, and price the real steps')
     skipped = collections.Counter()
+    host_wait_w = float((S.HOST or {}).get('host_wait_w', 0.0))
 
     def expand(pieces, exact):
         ps = [Piece(kind=k, request_id=r, tokens=t, context=c) for k, r, t, c in pieces]
@@ -1100,7 +1261,7 @@ def compare(S):
             _, sim_kernels = expand(s['pieces'], exact=False)
             dyn_j, kern_ms = predicted_dynamic(sim_kernels)
             e_real = energy_between(cum, a, a + span)
-            e_pred = S.IDLE_W * span + dyn_j
+            e_pred = S.IDLE_W * span + dyn_j + host_wait_w * max(0.0, dur - kern_ms / 1000.0)
             inside = nv.power_w[(nv.t_work_s >= a) & (nv.t_work_s <= a + span)]
             common = dict(t_start_ms=1000 * a, duration_ms=1000 * dur, gap_ms=1000 * gap,
                           decode_batch=sh['decode_batch'], prefill_chunks=sh['prefill_chunks'],

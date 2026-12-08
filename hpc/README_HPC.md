@@ -21,7 +21,8 @@ GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after i
 | `smoke.SBATCH`, `smoke.py` | a few minutes on an A100 that checks everything the real runs need |
 | `measure.SBATCH`, `simulate.SBATCH` | the two halves of a run |
 | `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps. `qwen3_run.py` also runs Qwen3-32B, OLMo-2 and Phi-4: `$MODEL_ID` picks the checkpoint |
-| `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export) |
+| `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export, the card energy model) |
+| `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy` |
 
 ## Steps
 
@@ -119,6 +120,18 @@ The template counts come from transformers 4.57.6's source and have not been che
     - Stage 1, EnergAIzer alone: whether each shape is an exact table row (then its predicted kernel is never used), in both M/N orders; a sweep with every table kernel forced; a 5-fold hold-out of its own one-token rows; and the table's rows by size, kernel and speed.
     - Stage 3: EnergAIzer re-priced with the kernel step D really ran, and an error budget (tiling, card, cache reuse, waits, the model's call). The rule was fixed in advance: tiling is the main cause if the right kernel removes at least half of the bytes-weighted error.
   - `bash hpc/run.sh tiling-check [BENCH_DIR]` reruns the CPU part alone.
+- To replace EnergAIzer's kernel energies with this card's own, run `bash hpc/run.sh energy`. With the kernel times corrected, decode energy is still 3–17% high and prefill about 10% low. It submits one chain into `runs/energy_<time>/`, and needs a calibration folder (`CAL_DIR`, default the newest with `card_factors.csv`):
+  - `fetch` (CPU) downloads Qwen3-8B, the model nothing is fitted on (`stage.py --weights-only`; `FETCH_MODELS=<ids> bash hpc/run.sh fetch` does this alone).
+  - `energy_bench.py` (A100, ~50 min) measures every kind of kernel the simulator prices, alone, in CUDA graphs, as energy above idle from NVML's counter:
+    - the five LLMs' 19 weight shapes at 1–4096 tokens;
+    - attention's two batched GEMMs (decode and prefill), softmax, and every elementwise op and precision the templates use;
+    - a gap test (power while the GPU waits for the CPU) and a heat test (idle power against temperature).
+    - The idle floor is re-measured every 45 s. `CARDS=3` short `--quick` copies run on other A100s to compare cards; they are dropped if they have not started within 8 h.
+  - Qwen3-8B is measured like the other LLMs (`run.sh qwen3-8b` alone).
+  - `energy_fit.py` (CPU) fits, per kernel class, energy = e0 + a × GB + b × GFLOP (+ power × roofline time for the GEMMs, if that predicts held-out points better). It checks the fit on held-out token counts, shapes and models, and gets `host_wait_w` from the gap test. It writes `energy_card.csv` and `energy_loo_<model>.csv`, then splits each LLM's profiled passes by kernel class.
+  - Every LLM run is re-simulated with its leave-one-out time factors and energies (`compare_out_factors_loo_factors_<m>_energy_energy_loo_<m>/`). Qwen3-8B is simulated with the card factors, with and without the new energies.
+  - `energy_report.py` (CPU) runs after all of them and ends with a verdict: every model's energy above idle, in steps with prefill and in decode-only steps, within ±5% of the real card.
+  - `ENERGY_MODEL=<csv> bash hpc/run.sh simulate <run_dir>` reruns one trace with a model file; it combines with `KERNEL_TIME_FACTORS`.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab
