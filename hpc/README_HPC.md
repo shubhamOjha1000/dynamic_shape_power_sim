@@ -108,6 +108,17 @@ The template counts come from transformers 4.57.6's source and have not been che
   - Check B predicts each model with one fit over the other models.
   - It also prints the multiplier's errors for comparison, an energy table (energy per pass, and mJ per GB of weights for decode), and every decode matrix multiply as EnergAIzer prices it (time, GB/s, power, mJ per GB).
   - It writes `card_factors.csv` and one `loo_factors_<model>.csv` per model into `runs/calibration_<time>/`. If check B holds, the log ends with the commands that rerun each whole trace with its leave-one-out file: `KERNEL_TIME_FACTORS=<file> bash hpc/run.sh simulate <run_dir>`.
+- To test whether EnergAIzer's kernel choice (its "tiling") is why its decode GEMM energies scatter (64–136 mJ per GB of weights by shape, against ~122 on the real card), run `bash hpc/run.sh tiling`. It submits two jobs into `runs/tiling_<time>/`.
+  - The GPU job (`hpc/gemm_bench.py`, ~35 min) measures every decode GEMM shape of the five LLMs alone, with the real weights. Each step changes one thing:
+    - A: EnergAIzer's own benchmark call, with cublasGemmEx's M = tokens, the same weights every call, and a sync after every call.
+    - B: as A, with rotating weight copies, so no weight stays in the 40 MB L2.
+    - C: as B, back to back.
+    - D: the model's own `F.linear`, the truth.
+    - Variants: D with the same weights (Dw), through cuBLASLt (E_lt), and with 2 tokens (E_m2).
+  - The CPU job (`hpc/tiling_check.py`) runs after it.
+    - Stage 1, EnergAIzer alone: whether each shape is an exact table row (then its predicted kernel is never used), in both M/N orders; a sweep with every table kernel forced; a 5-fold hold-out of its own one-token rows; and the table's rows by size, kernel and speed.
+    - Stage 3: EnergAIzer re-priced with the kernel step D really ran, and an error budget (tiling, card, cache reuse, waits, the model's call). The rule was fixed in advance: tiling is the main cause if the right kernel removes at least half of the bytes-weighted error.
+  - `bash hpc/run.sh tiling-check [BENCH_DIR]` reruns the CPU part alone.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab

@@ -13,6 +13,9 @@
 #     (REAL_KERNEL_TIMES=1 in front: LLM runs only, the simulator with the profiler's kernel times;
 #      KERNEL_TIME_FACTORS=<csv> in front: kernel times corrected with a fit from calibrate)
 #   bash hpc/run.sh calibrate [RUN_DIR ...]   fit a kernel-time correction, held-out checks (CPU)
+#   bash hpc/run.sh tiling             is EnergAIzer's kernel choice the GEMM energy error? A100 bench,
+#                                      then the CPU check with the error budget (chained)
+#   bash hpc/run.sh tiling-check [BENCH_DIR]  the CPU check alone (stage 3 only with a BENCH_DIR)
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -25,8 +28,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|simulate|calibrate) ;; *)
-  sed -n '2,21p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|simulate|calibrate|tiling|tiling-check) ;; *)
+  sed -n '2,24p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -141,6 +144,37 @@ calibrate)
         ${dirs[@]+"${dirs[@]}"})")
   echo "calibrate job $id (CPU) on ${#dirs[@]} run folders (0 = the newest of each LLM mode)"
   echo "  log: $CAL_DIR/ps-calibrate-$id.out   (ends with RESULT, then the next commands)"
+  ;;
+
+tiling)
+  RUN_DIR="$RUNS_DIR/tiling_$stamp"; mkdir -p "$RUN_DIR"
+  BENCH_DIR="$RUN_DIR/bench"; OUT_DIR="$RUN_DIR/check"
+  # shellcheck disable=SC2086
+  bid=$(jobid "$(sbatch --parsable --gres="$GPU_GRES" $EXTRA_SBATCH_ARGS \
+         --time="${MEAS_TIME:-01:00:00}" --output="$RUN_DIR/%x-%j.out" \
+         --export=ALL,REPO_DIR="$REPO_DIR",BENCH_DIR="$BENCH_DIR" "$HERE/tiling_bench.SBATCH")")
+  cid=$(jobid "$(sbatch --parsable --dependency="afterok:$bid" --kill-on-invalid-dep=yes \
+         --output="$RUN_DIR/%x-%j.out" \
+         --export=ALL,REPO_DIR="$REPO_DIR",BENCH_DIR="$BENCH_DIR",OUT_DIR="$OUT_DIR" \
+         "$HERE/tiling_check.SBATCH")")
+  echo "tiling test: GEMM bench job $bid (A100, ~35 min), then check job $cid (CPU, starts if the bench succeeds)"
+  echo "  run dir : $RUN_DIR"
+  echo "  logs    : $RUN_DIR/ps-tiling-bench-$bid.out (ends with GEMM BENCH DONE),"
+  echo "            $RUN_DIR/ps-tiling-check-$cid.out (ends with RESULT)"
+  ;;
+
+tiling-check)
+  BENCH_DIR=""
+  if [ -n "${2:-}" ]; then
+    BENCH_DIR="$(cd "$2" && pwd)"
+    [ -f "$BENCH_DIR/bench.csv" ] || { echo "no bench.csv in $BENCH_DIR"; exit 1; }
+  fi
+  OUT_DIR="$RUNS_DIR/tiling_check_$stamp"; mkdir -p "$OUT_DIR"
+  id=$(jobid "$(sbatch --parsable --output="$OUT_DIR/%x-%j.out" \
+        --export=ALL,REPO_DIR="$REPO_DIR",BENCH_DIR="$BENCH_DIR",OUT_DIR="$OUT_DIR" \
+        "$HERE/tiling_check.SBATCH")")
+  echo "tiling check job $id (CPU), stage 3 ${BENCH_DIR:+with $BENCH_DIR}${BENCH_DIR:-skipped (no BENCH_DIR)}"
+  echo "  log: $OUT_DIR/ps-tiling-check-$id.out   (ends with RESULT)"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"
