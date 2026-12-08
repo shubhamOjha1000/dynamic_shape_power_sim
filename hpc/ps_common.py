@@ -91,8 +91,9 @@ def parse_args(doc):
                    help='simulate only, qwen3_run.py: kernel times from the profiler, energies '
                         'from EnergAIzer (a diagnostic; see KernelTimeSwap)')
     p.add_argument('--kernel-time-factors', default='',
-                   help='simulate only, qwen3_run.py: the same correction with factors from a '
-                        'CSV (kind, kernel_class, time_factor), e.g. from hpc/calibrate.py')
+                   help='simulate only, qwen3_run.py: kernel times corrected with a CSV from '
+                        'hpc/calibrate.py (kind, kernel_class, time_factor, and optionally '
+                        'overhead_ms, floor_ms)')
     a = p.parse_args()
     a.run_dir = os.path.abspath(a.run_dir)
     os.makedirs(os.path.join(a.run_dir, 'tmp'), exist_ok=True)
@@ -818,31 +819,36 @@ def _entry_class(q, op):
 
 
 class KernelTimeSwap:
-    """Diagnostic: the simulator with the profiler's kernel times and EnergAIzer's energies.
+    """The simulator with corrected kernel times and EnergAIzer's energies above idle.
 
-    The question it answers: EnergAIzer's decode passes come out too long at too low a
-    power, with about the right energy. If every kernel took the time the real GPU took
-    and kept EnergAIzer's energy above idle, would the simulated trace match the real one
-    in both time and power? If yes, EnergAIzer's per-kernel times are the error and its
-    energies are fine. If the power is still off, its energies are wrong too.
+    Every kernel the simulator prices gets
+        new time = floor_ms + factor(pass kind, kernel class) x max(EnergAIzer ms - overhead_ms, 0)
+    for the classes mm, bmm, softmax and elementwise, and keeps its energy above
+    EnergAIzer's idle floor, so its power rises as its time shrinks. The step still lasts
+    at least the CPU time fitted from the real runs (engine.py), so where the real
+    executor was CPU-bound the simulator now is too.
 
-    How: the kernel check (section 5) profiled one real prefill pass and one real decode
-    pass. For each pass kind and kernel class (mm, bmm, softmax, elementwise),
-        factor = real GPU ms of that class / EnergAIzer ms of the same kernels.
-    Then every kernel the simulator prices gets time x factor, and its energy above
-    EnergAIzer's idle floor is kept, so its power rises as its time shrinks. The step
-    still lasts at least the CPU time fitted from the real runs (engine.py), so where the
-    real executor was CPU-bound the simulator now is too.
-
-    Per class, not per kernel: the profiler gives times per aten op, and the simulator's
-    kernels do not line up one to one with the real ones. The class totals of the two
-    profiled passes come out exactly right; other sizes reuse their factors.
+    Two sources for the numbers:
+    * add(): the REAL_KERNEL_TIMES diagnostic. overhead and floor are 0, and
+          factor = real GPU ms of a class / EnergAIzer ms of the same kernels
+      in the kernel check's profiled prefill and decode pass (section 5). The class
+      totals of those two passes come out exactly right; other sizes reuse the factors.
+      Per class, not per kernel: the profiler gives times per aten op, and the
+      simulator's kernels do not line up one to one with the real ones. It answers: if
+      every kernel took the real GPU's time and kept EnergAIzer's energy above idle,
+      would the simulated trace match the real one in time and power?
+    * from_csv(): a fit from hpc/calibrate.py. EnergAIzer's tables time each kernel in a
+      loop that syncs after every launch, so each of its times carries a fixed cost
+      (overhead_ms) the real card does not pay, and floor_ms is what the real card spends
+      on a kernel that does almost nothing. A plain factor cannot remove a fixed cost:
+      fitted at 512 tokens, it made every model's 128-token prefill 31-41% too slow.
     """
 
     CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
 
-    def __init__(self):
+    def __init__(self, overhead_ms=0.0, floor_ms=0.0):
         self.rows, self.factor = [], {}
+        self.overhead_ms, self.floor_ms = float(overhead_ms), float(floor_ms)
 
     def add(self, kind, case, table):
         """table: one kernel-check case, indexed by op label, with real_gpu_ms and
@@ -862,23 +868,30 @@ class KernelTimeSwap:
     def table(self):
         return pd.DataFrame(self.rows)
 
-    def corrected_ms(self, kind, ms_by_class):
-        """A pass's GPU time with these factors, from EnergAIzer ms per kernel class."""
-        return sum(ms * self.factor.get((kind, c), 1.0) for c, ms in ms_by_class.items())
+    def kernel_ms(self, kind, cls, t_ms):
+        """Corrected time of kernels of one pass kind and class; t_ms is EnergAIzer's ms,
+        one number or an array."""
+        f = self.factor.get((kind, cls), 1.0)
+        work = np.maximum(np.asarray(t_ms, dtype=float) - self.overhead_ms, 0.0)
+        return self.floor_ms + f * work
 
     @classmethod
     def from_csv(cls, path):
-        """Factors fitted elsewhere: a CSV with kind, kernel_class and time_factor."""
+        """Numbers fitted elsewhere: a CSV with kind, kernel_class and time_factor, and
+        optionally overhead_ms and floor_ms (one value, repeated on every row)."""
         df = pd.read_csv(path)
         missing = {'kind', 'kernel_class', 'time_factor'} - set(df.columns)
         if missing:
             raise SystemExit(f'{path} has no column(s) {sorted(missing)}')
-        swap = cls()
+        fixed = []
+        for col in ('overhead_ms', 'floor_ms'):
+            if col in df.columns and df[col].nunique() > 1:
+                raise SystemExit(f'{path}: {col} differs between rows')
+            fixed.append(float(df[col].iloc[0]) if col in df.columns else 0.0)
+        swap = cls(*fixed)
         for r in df.itertuples():
             swap.factor[(r.kind, r.kernel_class)] = float(r.time_factor)
-            swap.rows.append(dict(kind=r.kind, case=os.path.basename(path),
-                                  kernel_class=r.kernel_class, real_gpu_ms=np.nan,
-                                  energaizer_ms=np.nan, time_factor=float(r.time_factor)))
+        swap.rows = df.assign(source=os.path.basename(path)).to_dict('records')
         return swap
 
     def install(self):
@@ -889,12 +902,12 @@ class KernelTimeSwap:
         for kind in ('prefill', 'decode'):
             if not any(k == kind for k, _c in self.factor):
                 print(f'NOTE: no kernel check for {kind} passes; their times stay EnergAIzer\'s')
-        orig, factor = eng.price_kernel, dict(self.factor)
+        orig, swap = eng.price_kernel, self
 
         def price_kernel(predictor, q, op, tag='', extras=None, idle_w=eng.IDLE_W):
             t_ms, _p, e_j = orig(predictor, q, op, tag, extras, idle_w)
             kind = 'decode' if tag.partition('+')[0].endswith('decode') else 'prefill'
-            t2 = t_ms * factor.get((kind, _entry_class(q, op)), 1.0)
+            t2 = max(float(swap.kernel_ms(kind, _entry_class(q, op), t_ms)), 1e-4)
             e2 = (e_j - idle_w * t_ms / 1000.0) + idle_w * t2 / 1000.0   # same energy above idle
             return t2, e2 / (t2 / 1000.0), e2
 

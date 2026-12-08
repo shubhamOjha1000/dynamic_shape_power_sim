@@ -11,8 +11,8 @@
 #   bash hpc/run.sh phi4               ... microsoft/phi-4
 #   bash hpc/run.sh simulate RUN_DIR   redo only the CPU half of an earlier run
 #     (REAL_KERNEL_TIMES=1 in front: LLM runs only, the simulator with the profiler's kernel times;
-#      KERNEL_TIME_FACTORS=<csv> in front: the same with factors from calibrate)
-#   bash hpc/run.sh calibrate [RUN_DIR ...]   held-out checks of those factors over the LLM runs (CPU)
+#      KERNEL_TIME_FACTORS=<csv> in front: kernel times corrected with a fit from calibrate)
+#   bash hpc/run.sh calibrate [RUN_DIR ...]   fit a kernel-time correction, held-out checks (CPU)
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz

@@ -342,9 +342,15 @@ def simulate(args):
         src = (f'from {args.kernel_time_factors}' if args.kernel_time_factors
                else 'from this run\'s profiler')
         pc.banner(f'DIAGNOSTIC RUN: kernel times corrected {src}, energies from EnergAIzer')
-        print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one real '
-              'pass. Every simulated kernel gets its time x factor and keeps its energy above '
-              'idle (applied from the simulation below on; sections 5-6 are unchanged).')
+        if SWAP.overhead_ms or SWAP.floor_ms:
+            print(f'Every simulated kernel takes {1000 * SWAP.floor_ms:.2f} us + time_factor x '
+                  f'max(EnergAIzer time - {1000 * SWAP.overhead_ms:.2f} us, 0) and keeps its '
+                  'energy above idle (applied from the simulation below on; sections 5-6 are '
+                  'unchanged).')
+        else:
+            print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one '
+                  'real pass. Every simulated kernel gets its time x factor and keeps its energy '
+                  'above idle (applied from the simulation below on; sections 5-6 are unchanged).')
         pc.show(SWAP.table, digits=3)
 
     # ---- section 6, CPU half: the simulator's energy for the same passes

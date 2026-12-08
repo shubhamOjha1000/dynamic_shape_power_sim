@@ -101,11 +101,12 @@ The template counts come from transformers 4.57.6's source and have not been che
 - To run only some conditions: `CONDITIONS=light bash hpc/run.sh gpt2`.
 - To redo only the CPU half, for example after a simulator change: `bash hpc/run.sh simulate /scratch/$USER/powersim/runs/gpt2_<time>`. The GPU measurements are reused.
 - A diagnostic, for LLM runs only: `REAL_KERNEL_TIMES=1 bash hpc/run.sh simulate <run_dir>`. It reruns the simulator with each kernel's time set to what the profiler measured on the real GPU, with one factor per kernel class (matrix multiply, attention matrix multiply, softmax, elementwise) and pass kind. It keeps EnergAIzer's energy above idle. Results go to `compare_out_real_kernel_times/` and `<model>_sim_vs_real_real_kernel_times.zip`; the factors are in `kernel_time_factors.csv`. If the yellow line now matches the black one in both time and height, EnergAIzer's kernel times were the error.
-- To check whether those factors hold on data they were not fitted to, run `bash hpc/run.sh calibrate` (CPU). With no run folders given, it takes the newest run of each LLM.
-  - Check A applies each model's factors to its other pass sizes.
-  - Check B predicts each model with the median factors of the other models.
-  - It also prints an energy table: energy per pass, and mJ per GB of weights for decode.
-  - It writes `card_factors.csv` and one `loo_factors_<model>.csv` per model into `runs/calibration_<time>/`. The log ends with the commands that rerun each whole trace with its leave-one-out file: `KERNEL_TIME_FACTORS=<file> bash hpc/run.sh simulate <run_dir>`.
+- To fit a kernel-time correction and check it on data it was not fitted to, run `bash hpc/run.sh calibrate` (CPU). With no run folders given, it takes the newest run of each LLM.
+  - One multiplier per kernel class failed these checks (every 128-token prefill came out 31–41% too slow), because EnergAIzer charges a fixed cost of about 20 µs to every kernel and a multiplier cannot remove it. The model is now: new time = floor + scale × max(EnergAIzer time − overhead, 0). The overhead and floor are shared by all kernels, and there is one scale per pass kind and kernel class. It is fitted on the kernel check's per-op GPU times.
+  - Check A applies each model's own fit to its other pass sizes.
+  - Check B predicts each model with one fit over the other models.
+  - It also prints the multiplier's errors for comparison, an energy table (energy per pass, and mJ per GB of weights for decode), and every decode matrix multiply as EnergAIzer prices it (time, GB/s, power, mJ per GB).
+  - It writes `card_factors.csv` and one `loo_factors_<model>.csv` per model into `runs/calibration_<time>/`. If check B holds, the log ends with the commands that rerun each whole trace with its leave-one-out file: `KERNEL_TIME_FACTORS=<file> bash hpc/run.sh simulate <run_dir>`.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab
