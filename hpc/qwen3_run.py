@@ -287,6 +287,7 @@ def simulate(args):
         return pd.DataFrame(rows)
 
     OPCHECK, KTOTALS = [], []
+    SWAP = pc.KernelTimeSwap() if args.real_kernel_times else None
     for c in m['opcheck_raw']:
         t0 = time.time()
         r = c['ops']
@@ -296,6 +297,8 @@ def simulate(args):
         t = r.join(sg, how='outer').fillna(0.0)
         t['diff'] = t.real_ops - t.sim_entries
         t = t.sort_values('real_gpu_ms', ascending=False)
+        if SWAP is not None:
+            SWAP.add(c['kind'], c['case'], t)
         OPCHECK.append(t.reset_index().assign(case=c['case']))
         KTOTALS.append(dict(case=c['case'], real_ops=float(t.real_ops.sum()),
                             real_kernels=c['n_kernels'], sim_entries=len(s),
@@ -312,6 +315,12 @@ def simulate(args):
     KTOTALS = pd.DataFrame(KTOTALS).set_index('case') if KTOTALS else pd.DataFrame()
     pc.show(KTOTALS, digits=2)
     print(f'entries EnergAIzer could not price: {dict(unpriced) or "none"}')
+    if SWAP is not None:
+        pc.banner('DIAGNOSTIC RUN: kernel times from the profiler, energies from EnergAIzer')
+        print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one real '
+              'pass. Every simulated kernel gets its time x factor and keeps its energy above '
+              'idle (applied from the simulation below on; sections 5-6 are unchanged).')
+        pc.show(SWAP.table, digits=3)
 
     # ---- section 6, CPU half: the simulator's energy for the same passes
     pc.banner('One pass at a time: measured energy vs the simulator')
@@ -345,14 +354,19 @@ def simulate(args):
     HOST, HOSTDATA = pc.fit_host(m['real_runs'], RUN, settings['HOST_TIME'],
                                  settings['HOST_WAIT_W'])
     FLOOR, FLOORS = pc.idle_floors(m['real_runs'], RUN, IDLE_W, m['have_energy'])
-    OUT = os.path.join(args.run_dir, 'compare_out')
+    suffix = '_real_kernel_times' if SWAP is not None else ''
+    OUT = os.path.join(args.run_dir, 'compare_out' + suffix)
     os.makedirs(OUT, exist_ok=True)
+    if SWAP is not None:
+        SWAP.install()
     S = types.SimpleNamespace(
         RUN=RUN, REPEATS=settings['REPEATS'], CONDITIONS=settings['CONDITIONS'],
         PLOT_DT_S=settings['PLOT_DT_S'], REAL_RUNS=m['real_runs'], rw=rw, gee=gee, XS=XS,
         IDLE_W=IDLE_W, LUT_IDLE_W=LUT_IDLE_W, HOST=HOST, FLOOR=FLOOR,
         have_energy=m['have_energy'], sched_for=sched_for, make_traffic=make_traffic,
-        engine_kwargs={'model': MC}, bucketing=bucketing, OUT=OUT, run_dir=args.run_dir)
+        engine_kwargs={'model': MC}, bucketing=bucketing, OUT=OUT, run_dir=args.run_dir,
+        SIM_LABEL=('simulator, profiler kernel times' if SWAP is not None
+                   else 'simulator, its own clock'))
     SUMMARY, SIM, REAL_TR, PRED_TR, STEPS = pc.compare(S)
     SERIES, CORR = pc.plot_all(S, SUMMARY, SIM, REAL_TR, PRED_TR, STEPS)
 
@@ -362,7 +376,8 @@ def simulate(args):
               ('pass_check.csv', PASSCHECK, True), ('idle_floors.csv', FLOORS, False),
               ('host_fit_steps.csv', HOSTDATA, False),
               ('clock_idle.csv', clk['idle_df'], False), ('clock_load.csv', clk['load_df'], False),
-              ('clock_after_load.csv', clk['decay_df'], False)]
+              ('clock_after_load.csv', clk['decay_df'], False),
+              ('kernel_time_factors.csv', SWAP.table if SWAP is not None else None, False)]
     settings_row = {
         'conditions': ','.join(RUN), 'repeats': settings['REPEATS'], 'bucket': settings['BUCKET'],
         'extras': XS.name if XS is not None else 'off',
@@ -374,9 +389,10 @@ def simulate(args):
         'transformers': m['env'].get('transformers'), 'kv_blocks': m['kv_blocks'],
         'idle_w': IDLE_W, 'idle_mhz': clk.get('idle_mhz'),
         'idle_w_at_target_clock': clk['warm_idle_w'],
-        'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S']}
+        'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S'],
+        'kernel_times': 'profiler, per class (diagnostic)' if SWAP is not None else 'EnergAIzer'}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
-              f'{SHAPE.name}_sim_vs_real.zip')
+              f'{SHAPE.name}_sim_vs_real{suffix}.zip')
     pc.headline(SUMMARY, CORR)
 
 

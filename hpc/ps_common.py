@@ -87,6 +87,9 @@ def parse_args(doc):
                    help='measure only: keep going even if the clock under load is not TARGET_MHZ')
     p.add_argument('--art-dir', default=os.environ.get('ART_DIR', ''),
                    help='simulate only: EnergAIzer checkout with its tables (default: $ART_DIR)')
+    p.add_argument('--real-kernel-times', action='store_true',
+                   help='simulate only, qwen3_run.py: kernel times from the profiler, energies '
+                        'from EnergAIzer (a diagnostic; see KernelTimeSwap)')
     a = p.parse_args()
     a.run_dir = os.path.abspath(a.run_dir)
     os.makedirs(os.path.join(a.run_dir, 'tmp'), exist_ok=True)
@@ -786,6 +789,95 @@ class Bucketing:
                 self.mixed._piece_extras = saved[1]
 
 
+def _label_class(label):
+    """Kernel class of a profiler op label (aten::mm, aten::bmm, aten::_softmax, ...)."""
+    if 'softmax' in label:
+        return 'softmax'
+    if label.endswith('bmm'):
+        return 'bmm'
+    if label.endswith('mm'):                     # aten::mm, aten::addmm
+        return 'mm'
+    return 'elementwise'
+
+
+def _entry_class(q, op):
+    """The same class for an EnergAIzer entry, matching _label_class on the LLM templates:
+    linear layers are batch-1 GEMMs (aten::mm); attention and the rotary GEMM (K = 1) are
+    aten::bmm."""
+    kind = op[0] if op else ''
+    if kind == 'gemm':
+        return 'mm' if q.get('batch', 1) == 1 and q.get('dimK', 0) > 1 else 'bmm'
+    if kind.startswith('softmax'):
+        return 'softmax'
+    return 'elementwise'
+
+
+class KernelTimeSwap:
+    """Diagnostic: the simulator with the profiler's kernel times and EnergAIzer's energies.
+
+    The question it answers: EnergAIzer's decode passes come out too long at too low a
+    power, with about the right energy. If every kernel took the time the real GPU took
+    and kept EnergAIzer's energy above idle, would the simulated trace match the real one
+    in both time and power? If yes, EnergAIzer's per-kernel times are the error and its
+    energies are fine. If the power is still off, its energies are wrong too.
+
+    How: the kernel check (section 5) profiled one real prefill pass and one real decode
+    pass. For each pass kind and kernel class (mm, bmm, softmax, elementwise),
+        factor = real GPU ms of that class / EnergAIzer ms of the same kernels.
+    Then every kernel the simulator prices gets time x factor, and its energy above
+    EnergAIzer's idle floor is kept, so its power rises as its time shrinks. The step
+    still lasts at least the CPU time fitted from the real runs (engine.py), so where the
+    real executor was CPU-bound the simulator now is too.
+
+    Per class, not per kernel: the profiler gives times per aten op, and the simulator's
+    kernels do not line up one to one with the real ones. The class totals of the two
+    profiled passes come out exactly right; other sizes reuse their factors.
+    """
+
+    CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
+
+    def __init__(self):
+        self.rows, self.factor = [], {}
+
+    def add(self, kind, case, table):
+        """table: one kernel-check case, indexed by op label, with real_gpu_ms and
+        energaizer_ms per pass."""
+        real, sim = collections.Counter(), collections.Counter()
+        for label, row in table.iterrows():
+            c = _label_class(str(label))
+            real[c] += float(row['real_gpu_ms'])
+            sim[c] += float(row['energaizer_ms'])
+        for c in self.CLASSES:
+            f = real[c] / sim[c] if real[c] > 0 and sim[c] > 0 else 1.0
+            self.factor[(kind, c)] = f
+            self.rows.append(dict(kind=kind, case=case, kernel_class=c, real_gpu_ms=real[c],
+                                  energaizer_ms=sim[c], time_factor=f))
+
+    @property
+    def table(self):
+        return pd.DataFrame(self.rows)
+
+    def install(self):
+        """Wrap dynshape.engine.price_kernel, which the engine and compare() both call."""
+        import dynshape.engine as eng
+        if getattr(eng.price_kernel, 'time_swap', False):
+            raise RuntimeError('KernelTimeSwap is already installed')
+        for kind in ('prefill', 'decode'):
+            if not any(k == kind for k, _c in self.factor):
+                print(f'NOTE: no kernel check for {kind} passes; their times stay EnergAIzer\'s')
+        orig, factor = eng.price_kernel, dict(self.factor)
+
+        def price_kernel(predictor, q, op, tag='', extras=None, idle_w=eng.IDLE_W):
+            t_ms, _p, e_j = orig(predictor, q, op, tag, extras, idle_w)
+            kind = 'decode' if tag.partition('+')[0].endswith('decode') else 'prefill'
+            t2 = t_ms * factor.get((kind, _entry_class(q, op)), 1.0)
+            e2 = (e_j - idle_w * t_ms / 1000.0) + idle_w * t2 / 1000.0   # same energy above idle
+            return t2, e2 / (t2 / 1000.0), e2
+
+        price_kernel.time_swap = True
+        eng.price_kernel = price_kernel
+
+
 def fit_host(real_runs_, run_names, host_time, host_wait_w):
     """CPU time per step, fitted from the real runs (section 5b / 8b)."""
     banner('CPU time per step, fitted from the real runs')
@@ -1084,7 +1176,7 @@ def plot_all(S, SUMMARY, SIM, REAL_TR, PRED_TR, STEPS):
             CORR[name] = (float(np.corrcoef(ser.real_dyn_w[m], ser.sim_dyn_w[m])[0, 1])
                           if m.sum() > 2 else np.nan)
             ax.step(ser.t_s, ser.sim_dyn_w, where='post', color=SIM_COLOR, lw=2.6,
-                    label='simulator, its own clock')
+                    label=getattr(S, 'SIM_LABEL', 'simulator, its own clock'))
             ax.step(ser.t_s, ser.real_dyn_w, where='post', color='black', lw=1.3,
                     label='real A100 (NVML)')
             s = SUMMARY[(SUMMARY.condition == name) & (SUMMARY.run == 1)].iloc[0]

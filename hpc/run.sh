@@ -10,7 +10,7 @@
 #   bash hpc/run.sh olmo2-13b          ... allenai/OLMo-2-1124-13B
 #   bash hpc/run.sh phi4               ... microsoft/phi-4
 #   bash hpc/run.sh simulate RUN_DIR   redo only the CPU half of an earlier run
-#
+#     (REAL_KERNEL_TIMES=1 in front: LLM runs only, the simulator with the profiler's kernel times)
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -102,6 +102,11 @@ simulate)
     *) MODEL="${MODEL:?set MODEL=gpt2 or MODEL=qwen3 for this folder}"; name="$MODEL" ;;
   esac
   sim_t="${SIM_TIME:-$sim_t}"
+  if [ "${REAL_KERNEL_TIMES:-0}" = 1 ]; then
+    [ "$MODEL" = qwen3 ] || { echo "REAL_KERNEL_TIMES=1 is for the LLM runs, not $MODEL"; exit 1; }
+    name="$name-realtimes"
+    echo "diagnostic: profiler kernel times; results in $RUN_DIR/compare_out_real_kernel_times/"
+  fi
   sid=$(jobid "$(sbatch --parsable --job-name="ps-$name-simulate" --time="$sim_t" \
          --output="$RUN_DIR/%x-%j.out" \
          --export="ALL,REPO_DIR=$REPO_DIR,MODEL=$MODEL,RUN_DIR=$RUN_DIR" "$HERE/simulate.SBATCH")")

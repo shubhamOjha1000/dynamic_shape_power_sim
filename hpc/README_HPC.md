@@ -100,6 +100,7 @@ The template counts come from transformers 4.57.6's source and have not been che
 - After changing code on the Mac: `git push` there, then `git pull` in `/scratch/$USER/powersim/dynamic_shape_power_sim`.
 - To run only some conditions: `CONDITIONS=light bash hpc/run.sh gpt2`.
 - To redo only the CPU half, for example after a simulator change: `bash hpc/run.sh simulate /scratch/$USER/powersim/runs/gpt2_<time>`. The GPU measurements are reused.
+- A diagnostic, for LLM runs only: `REAL_KERNEL_TIMES=1 bash hpc/run.sh simulate <run_dir>`. It reruns the simulator with each kernel's time set to what the profiler measured on the real GPU, with one factor per kernel class (matrix multiply, attention matrix multiply, softmax, elementwise) and pass kind. It keeps EnergAIzer's energy above idle. Results go to `compare_out_real_kernel_times/` and `<model>_sim_vs_real_real_kernel_times.zip`; the factors are in `kernel_time_factors.csv`. If the yellow line now matches the black one in both time and height, EnergAIzer's kernel times were the error.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab
