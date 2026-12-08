@@ -1,53 +1,56 @@
 """
-Held-out checks of a kernel-time correction for EnergAIzer, from finished LLM runs (CPU only).
+Held-out checks of a kernel-time correction and an energy patch for EnergAIzer, from finished
+LLM runs (CPU only).
 
     python hpc/calibrate.py --out DIR [RUN_DIR ...]     # via: bash hpc/run.sh calibrate
 
-Background. EnergAIzer's kernel times are too long on Torch's A100-SXM4-80GB. Its tables time
-every kernel in a loop that syncs after each launch, on a PCIe card with less memory bandwidth.
+TIME. EnergAIzer's kernel times are too long on Torch's A100-SXM4-80GB. Its tables time every
+kernel in a loop that syncs after each launch, on a PCIe card with less memory bandwidth.
 REAL_KERNEL_TIMES=1 showed that the simulator matches the real runs in time and shape once each
-kernel's time is corrected.
-
-The first correction tried was one multiplier per pass kind and kernel class. It failed this
-script's checks on 2026-12-08: fitted at 512 tokens, it made every model's 128-token prefill
-31-41% too slow, because a multiplier cannot remove a fixed cost per kernel. The model is now
+kernel's time is corrected. The correction is
 
     new time = floor + scale(pass kind, kernel class) x max(EnergAIzer time - overhead, 0)
 
-    overhead  the fixed cost EnergAIzer charges every kernel (its sync after each launch)
+    overhead  the fixed cost EnergAIzer charges every kernel (its sync after each launch). It is
+              read from EnergAIzer itself, not fitted to the real runs: the median EnergAIzer
+              time of the decode passes' elementwise kernels, which move almost no data.
     floor     what the real card spends on a kernel that does almost nothing
     scale     the rest of the time, real over EnergAIzer, for prefill and decode x mm, bmm,
               softmax, elementwise
 
-It is fitted by least squares to the kernel check's GPU time per op (prefill 512 tokens and
-decode at 512 keys). Each op's error counts as a share of its pass's GPU time, every number is
->= 0, and each scale is pulled weakly towards 1, so a class whose kernels never exceed the
-overhead keeps scale 1. The overhead is searched on a grid.
+Floor and scales are fitted by least squares to the kernel check's GPU time per op (prefill 512
+tokens and decode at 512 keys). Each op's error counts as a share of its pass's GPU time, every
+number is >= 0, and each scale is pulled weakly towards 1.
+History: one multiplier per class (ada7d1f) made every 128-token prefill 31-41% too slow. Fitting
+the overhead too (3161b14) did not help: from one pass size the fit cannot tell the overhead from
+the rest, and it chose 0 for three of the five models.
+
+ENERGY. EnergAIzer prices some decode GEMM shapes at about its idle power, so those kernels get no
+energy above idle: OLMo-2-7B's 4096 x 4096 (q, k, v and o, a third of its weights) at 46.4 W
+against an idle floor of 47.35 W, and Qwen3's 1024 x 5120. A decode GEMM (M <= 16) priced below
+BROKEN_W above idle gets instead its weights' GB x the median mJ per GB of EnergAIzer's healthy
+decode GEMMs. Both numbers come from EnergAIzer's own prices, not from the real runs.
 
   check A   other pass sizes. Each model's own fit, applied to its four pass-check passes
             (prefill 128 and 1000, decode at 128 and 1000), against the real GPU time.
   check B   other models. Each model is predicted by one fit over the OTHER models' kernel
             checks, on all six of its passes.
   card      one fit over every model's kernel checks, on the held-out sizes.
-  baseline  the multiplier, the previous correction, for comparison.
-  energy    per pass, the real GPU-work energy against EnergAIzer's, and for decode the
-            energy per GB of weights read.
-  GEMMs     every distinct decode matrix multiply of each model: EnergAIzer's time, GB/s,
-            power and energy per GB. This is for OLMo-2-7B: its decode GEMM energy per GB is
-            ~40% below the other models' in EnergAIzer, while the real energy per GB is the
-            same for all five. A GEMM faster than EnergAIzer's own card can stream is a time
-            error in its tables; a normal speed at low power is a power error.
+  baseline  the multiplier, the first correction, for comparison.
+  energy    per held-out pass, the real GPU-work energy against EnergAIzer's, before and after
+            the energy patch, and for decode the energy per GB of weights read.
 
 Run folders: those given, else the newest finished qwen3, qwen3-32b, olmo2-7b, olmo2-13b and
 phi4 runs in --runs-dir. Writes into --out:
     fits.csv                    every fit: overhead, floor and the eight scales
-    card_factors.csv            the fit over all models: the candidate correction for this card
+    card_factors.csv            the fit over all models, with the energy patch: the candidate
+                                correction for this card
     loo_factors_<model>.csv     the fit over the OTHER models, one file per model, for
                                 KERNEL_TIME_FACTORS=<file> bash hpc/run.sh simulate <run_dir>
-    multiplier_by_model.csv     the previous correction's factors, for comparison
+    multiplier_by_model.csv     the first correction's factors, for comparison
     passes.csv                  every pass: real and EnergAIzer ms, every correction, errors
     energy.csv                  the energy table
-    decode_gemms.csv, decode_mm_by_model.csv   the GEMM tables
+    decode_gemms.csv, decode_mm_by_model.csv   the decode GEMMs as EnergAIzer prices them
 """
 
 import argparse
@@ -69,10 +72,11 @@ CLASSES = pc.KernelTimeSwap.CLASSES
 KINDS = ('prefill', 'decode')
 GROUPS = [(k, c) for k in KINDS for c in CLASSES]
 SHORT = dict(mm='mm', bmm='bmm', softmax='softmax', elementwise='elem')
-TOL_PCT = 10.0                                 # "holds" = every pass within this
-OVERHEAD_GRID_MS = np.arange(0.0, 0.0605, 0.0005)   # 0 to 60 us in steps of 0.5 us
+TOL_PCT = 10.0      # "holds" = every pass within this
 PULL = 0.01         # each scale's pull towards 1: a scale off by 1 costs as much as 1% of a pass
 PCIE_GBPS = 1555.0  # memory bandwidth of the A100-PCIe-40GB that EnergAIzer's tables come from
+BROKEN_W = 20.0     # a decode GEMM priced below this many W above idle is a broken table row;
+                    # the healthy ones draw ~55-160 W above idle in EnergAIzer's tables
 
 
 def newest_runs(runs_dir):
@@ -142,8 +146,8 @@ def decode_gemms(shape, rw, xs, gee, lut_idle_w, ctx):
 
 def per_run(run_dir, gee, lut_idle_w):
     """(shape, passes, decode GEMM rows) for one run folder. A pass is a dict with the
-    simulator's kernels for it (entries: op, cls, ms, dyn_mj) and, for the kernel check,
-    the profiler's GPU ms per op (real_ops, by canon label)."""
+    simulator's kernels for it (entries: op, cls, ms, dyn_mj, kclass, gemm_m/n/k) and, for
+    the kernel check, the profiler's GPU ms per op (real_ops, by canon label)."""
     from dynshape import Piece
     m = pc.load_measurements(run_dir)
     st, shape = m['settings'], m['shape']
@@ -217,9 +221,9 @@ def nnls(A, b):
     return x
 
 
-def fit_fixed_cost(rows, name):
-    """KernelTimeSwap(overhead, floor) with a scale per (pass kind, kernel class), fitted to
-    kernel-check rows (see the module docstring)."""
+def fit_fixed_cost(rows, name, overhead_ms, gemm_mj_per_gb):
+    """KernelTimeSwap with EnergAIzer's overhead, and the floor and a scale per (pass kind,
+    kernel class) fitted to kernel-check rows (see the module docstring)."""
     if not rows:
         raise SystemExit(f'no kernel-check rows to fit ({name})')
     groups = sorted({(r['kind'], r['cls']) for r in rows})
@@ -232,25 +236,19 @@ def fit_fixed_cost(rows, name):
     for j, g in enumerate(groups):
         A[n_rows + j, col[g]] = PULL                                      # scale -> 1
     gcol = np.array([col[(r['kind'], r['cls'])] for r in rows])
-    best = None
-    for o in OVERHEAD_GRID_MS:
-        A[:n_rows, 1:] = 0.0
-        A[np.arange(n_rows), gcol] = np.array(
-            [np.maximum(r['ms'] - o, 0.0).sum() for r in rows]) * w
-        x = nnls(A, b)
-        sse = float(((A @ x - b) ** 2).sum())
-        if best is None or sse < best[0]:
-            best = (sse, float(o), x.copy())
-    _sse, o, x = best
-    swap = pc.KernelTimeSwap(overhead_ms=o, floor_ms=float(x[0]))
+    A[np.arange(n_rows), gcol] = np.array(
+        [np.maximum(r['ms'] - overhead_ms, 0.0).sum() for r in rows]) * w
+    x = nnls(A, b)
+    swap = pc.KernelTimeSwap(overhead_ms=overhead_ms, floor_ms=float(x[0]),
+                             gemm_mj_per_gb=gemm_mj_per_gb, broken_w=BROKEN_W)
     for g in groups:
         swap.factor[g] = float(x[col[g]])
     for k, c in GROUPS:
         swap.rows.append(dict(kind=k, kernel_class=c, time_factor=swap.factor.get((k, c), 1.0),
-                              overhead_ms=o, floor_ms=float(x[0]), fitted=(k, c) in col,
-                              fit=name, models=len({r['model'] for r in rows})))
-    if o in (OVERHEAD_GRID_MS[0], OVERHEAD_GRID_MS[-1]):
-        print(f'  NOTE: {name}: the overhead {1000 * o:.1f} us is at the edge of the search grid')
+                              overhead_ms=overhead_ms, floor_ms=float(x[0]),
+                              gemm_mj_per_gb=gemm_mj_per_gb, broken_w=BROKEN_W,
+                              fitted=(k, c) in col, fit=name,
+                              models=len({r['model'] for r in rows})))
     return swap
 
 
@@ -283,6 +281,14 @@ def predict_ms(swap, p):
     e = p['entries']
     return float(sum(swap.kernel_ms(p['kind'], c, g.ms.to_numpy(float)).sum()
                      for c, g in e.groupby('cls')))
+
+
+def patched(swap, p):
+    """(energy above idle in mJ with the energy patch, kernels patched) for one pass."""
+    e = p['entries']
+    args = (e.kclass, e.gemm_m, e.gemm_n, e.gemm_k, e.ms, e.dyn_mj)
+    return float(swap.dyn_mj(*args).sum()), int(swap.broken(e.kclass, e.gemm_m, e.ms,
+                                                             e.dyn_mj).sum())
 
 
 # ============================================================================ main
@@ -319,13 +325,45 @@ def main():
         gemm_rows += gm
         print(f'  {shape.name}: {len(ps)} passes')
 
+    # ---- EnergAIzer's own numbers: the overhead, and the broken GEMM rows
+    pc.banner('From EnergAIzer\'s own prices: the overhead per kernel, and broken GEMM rows')
+    dec_ew = np.concatenate([q['entries'].ms[q['entries'].cls == 'elementwise'].to_numpy(float)
+                             for q in passes if q['kind'] == 'decode'])
+    dec_ew = dec_ew[dec_ew > 0]
+    if not len(dec_ew):
+        raise SystemExit('no priced elementwise kernels in the decode passes')
+    overhead_ms = float(np.median(dec_ew))
+    print(f'overhead = median EnergAIzer time of the decode passes\' elementwise kernels: '
+          f'{1000 * overhead_ms:.1f} us (over {len(dec_ew)} kernels; 10th-90th percentile '
+          f'{1000 * np.percentile(dec_ew, 10):.1f}-{1000 * np.percentile(dec_ew, 90):.1f} us)')
+    G = pd.DataFrame(gemm_rows)
+    if G.empty:
+        raise SystemExit('no decode GEMMs could be priced')
+    G['broken'] = G.w_above_idle < BROKEN_W
+    G = G.sort_values(['model', 'weights_mb']).reset_index(drop=True)
+    G.to_csv(os.path.join(a.out, 'decode_gemms.csv'), index=False)
+    shapes = G.drop_duplicates(['N', 'K'])
+    small = shapes[shapes.weights_mb <= 400]
+    if len(small) >= 2:
+        slope, icpt = np.polyfit(small.weights_mb, small.energaizer_us, 1)
+        if slope > 0:
+            print(f'cross-check, decode GEMMs up to 400 MB ({len(small)} shapes): EnergAIzer time '
+                  f'= {icpt:.1f} us + the weights at {1.0 / slope:.2f} TB/s')
+    healthy = shapes[~shapes.broken]
+    gemm_mj_per_gb = float(healthy.mj_per_gb.median()) if len(healthy) else 0.0
+    print(f'energy patch: {len(healthy)} healthy decode GEMM shapes, median '
+          f'{gemm_mj_per_gb:.1f} mJ per GB of weights. Shapes priced below {BROKEN_W:.0f} W above '
+          f'idle, which get that instead:')
+    pc.show(G[G.broken][['model', 'N', 'K', 'per_pass', 'weights_mb', 'energaizer_us',
+                         'power_w', 'w_above_idle', 'mj_per_gb']], digits=1)
+
     # ---- the fits
     pc.banner('Fixed-cost model: new time = floor + scale x max(EnergAIzer time - overhead, 0)')
-    print('overhead: the fixed cost EnergAIzer charges every kernel. floor: the real card\'s time '
-          'for a kernel that does almost nothing.\nscale: real over EnergAIzer for the rest of '
-          'the time, per pass kind and kernel class (1 = unchanged).\nFitted on the kernel '
-          'checks (prefill 512, decode @512): own = one model, all but X = check B, all models '
-          '= the card.')
+    print(f'overhead {1000 * overhead_ms:.1f} us from EnergAIzer (above), the same in every fit. '
+          'floor: the real card\'s time for a kernel that does almost nothing.\nscale: real over '
+          'EnergAIzer for the rest of the time, per pass kind and kernel class (1 = unchanged).\n'
+          'Fitted on the kernel checks (prefill 512, decode @512): own = one model, all but X = '
+          'check B, all models = the card.')
     rows, skipped = op_rows(passes)
     if skipped:
         print(f'ops left out of the fit, no counterpart on the other side ({len(skipped)}):')
@@ -334,10 +372,11 @@ def main():
     by_model = collections.defaultdict(list)
     for r in rows:
         by_model[r['model']].append(r)
-    own = {mdl: fit_fixed_cost(by_model[mdl], f'own: {mdl}') for mdl in models}
-    loo = {mdl: fit_fixed_cost([r for r in rows if r['model'] != mdl], f'all but {mdl}')
+    own = {mdl: fit_fixed_cost(by_model[mdl], f'own: {mdl}', overhead_ms, gemm_mj_per_gb)
            for mdl in models}
-    card = fit_fixed_cost(rows, 'all models')
+    loo = {mdl: fit_fixed_cost([r for r in rows if r['model'] != mdl], f'all but {mdl}',
+                               overhead_ms, gemm_mj_per_gb) for mdl in models}
+    card = fit_fixed_cost(rows, 'all models', overhead_ms, gemm_mj_per_gb)
     FT = pd.DataFrame([fit_row(f'own: {mdl}', own[mdl]) for mdl in models]
                       + [fit_row(f'all but {mdl}', loo[mdl]) for mdl in models]
                       + [fit_row('all models', card)])
@@ -347,7 +386,7 @@ def main():
     for mdl in models:
         loo[mdl].table.to_csv(os.path.join(a.out, f'loo_factors_{mdl}.csv'), index=False)
 
-    # the previous correction, one multiplier per class, for comparison
+    # the first correction, one multiplier per class, for comparison
     mult_own = {}
     for mdl in models:
         s = pc.KernelTimeSwap()
@@ -364,6 +403,9 @@ def main():
                       for q in passes])
     P['energaizer_ms'] = [float(q['entries'].ms.sum()) for q in passes]
     P['energaizer_mj'] = [float(q['entries'].dyn_mj.sum()) for q in passes]
+    pe = [patched(card, q) for q in passes]
+    P['patched_mj'] = [v for v, _n in pe]
+    P['patched_kernels'] = [n for _v, n in pe]
     for c in CLASSES:
         P[f'mj_{c}'] = [float(q['entries'].dyn_mj[q['entries'].cls == c].sum()) for q in passes]
     for col, pick in (('own_ms', own), ('loo_ms', loo), ('mult_own_ms', mult_own),
@@ -376,7 +418,7 @@ def main():
         P[f'err_{name}_pct'] = 100 * (P[col] / P.real_gpu_ms - 1)
     P.to_csv(os.path.join(a.out, 'passes.csv'), index=False)
     pc.banner('GPU time per pass: real vs EnergAIzer, the multiplier and the fixed-cost model')
-    print('err_mult_*: the previous correction. err_own / err_loo / err_card: the fixed-cost '
+    print('err_mult_*: the first correction. err_own / err_loo / err_card: the fixed-cost '
           'model fitted on this model / the other models / all models.')
     pc.show(P[['model', 'case', 'role', 'real_gpu_ms', 'energaizer_ms', 'own_ms', 'loo_ms',
                'err_uncorrected_pct', 'err_mult_own_pct', 'err_mult_loo_pct', 'err_own_pct',
@@ -390,61 +432,56 @@ def main():
     # ---- energy
     E = P[held].copy()
     E['err_energy_pct'] = 100 * (E.energaizer_mj / E.real_gpu_work_mj - 1)
+    E['err_patched_pct'] = 100 * (E.patched_mj / E.real_gpu_work_mj - 1)
     E['real_mj_per_gb'] = E.real_gpu_work_mj / E.weights_gb
     E['energaizer_mj_per_gb'] = E.energaizer_mj / E.weights_gb
-    E['energaizer_mm_mj_per_gb'] = E.mj_mm / E.weights_gb
+    E['patched_mj_per_gb'] = E.patched_mj / E.weights_gb
     E['mm_share_of_energaizer_mj'] = E.mj_mm / E.energaizer_mj
-    ecols = ['model', 'case', 'real_gpu_work_mj', 'energaizer_mj', 'err_energy_pct', 'weights_gb',
-             'real_mj_per_gb', 'energaizer_mj_per_gb', 'energaizer_mm_mj_per_gb',
-             'mm_share_of_energaizer_mj']
-    E[ecols + [f'mj_{c}' for c in CLASSES]].to_csv(os.path.join(a.out, 'energy.csv'), index=False)
-    pc.banner('Energy per pass above idle: real GPU work vs EnergAIzer (held-out passes)')
+    ecols = ['model', 'case', 'real_gpu_work_mj', 'energaizer_mj', 'patched_mj', 'patched_kernels',
+             'err_energy_pct', 'err_patched_pct', 'real_mj_per_gb', 'energaizer_mj_per_gb',
+             'patched_mj_per_gb', 'mm_share_of_energaizer_mj']
+    E[ecols + ['weights_gb'] + [f'mj_{c}' for c in CLASSES]].to_csv(
+        os.path.join(a.out, 'energy.csv'), index=False)
+    pc.banner('Energy per pass above idle: real GPU work vs EnergAIzer, before and after the patch')
     pc.show(E[ecols], digits=2)
     dec = E[E.kind == 'decode']
-    if len(dec):
-        pc.show(dec.groupby('model')[['real_mj_per_gb', 'energaizer_mj_per_gb',
-                                      'energaizer_mm_mj_per_gb', 'err_energy_pct']].mean(),
-                'decode, mean of the held-out decode passes: mJ per GB of weights', digits=2)
+    dsum = dec.groupby('model')[['real_mj_per_gb', 'energaizer_mj_per_gb', 'patched_mj_per_gb',
+                                 'err_energy_pct', 'err_patched_pct']].mean()
+    if len(dsum):
+        pc.show(dsum, 'decode, mean of the held-out decode passes: mJ per GB of weights', digits=2)
 
     # ---- the decode GEMMs, shape by shape
-    G = pd.DataFrame(gemm_rows)
-    if len(G):
-        G = G.sort_values(['model', 'weights_mb']).reset_index(drop=True)
-        G.to_csv(os.path.join(a.out, 'decode_gemms.csv'), index=False)
-        pc.banner('Decode matrix multiplies (one token), as EnergAIzer prices them')
-        print(f'EnergAIzer\'s card (A100-PCIe-40GB) streams at most {PCIE_GBPS:.0f} GB/s. A GEMM '
-              'faster than that is too short in its tables (a time error); one at a normal '
-              'speed\nwith low W above idle has too little power (a power error). N x K is the '
-              'weight matrix.')
-        pc.show(G[['model', 'N', 'K', 'per_pass', 'weights_mb', 'energaizer_us',
-                   'energaizer_gb_per_s', 'power_w', 'w_above_idle', 'mj_per_gb']], digits=1)
-        mm_rows = []
-        for q in passes:
-            if q['role'] != 'fit' or q['kind'] != 'decode':
-                continue
-            g = G[G.model == q['model']]
-            gb = float((g.per_pass * g.weights_mb).sum()) / 1000.0
-            mm = q['entries'][q['entries'].cls == 'mm']
-            real_ms = float(sum(v for k, v in q['real_ops'].items()
-                                if pc._label_class(k) == 'mm'))
-            e_ms = float(mm.ms.sum())
-            mm_rows.append(dict(model=q['model'], case=q['case'], weights_gb=gb,
-                                real_mm_ms=real_ms, energaizer_mm_ms=e_ms,
-                                real_gb_per_s=gb / (real_ms / 1000.0) if real_ms > 0 else np.nan,
-                                energaizer_gb_per_s=gb / (e_ms / 1000.0) if e_ms > 0 else np.nan,
-                                energaizer_mj_per_gb=float(mm.dyn_mj.sum()) / gb if gb else np.nan))
-        MM = pd.DataFrame(mm_rows)
-        MM.to_csv(os.path.join(a.out, 'decode_mm_by_model.csv'), index=False)
-        pc.show(MM, 'all decode matrix multiplies of the kernel check: real (profiler) vs '
-                    'EnergAIzer', digits=1)
+    pc.banner('Decode matrix multiplies (one token), as EnergAIzer prices them')
+    print(f'EnergAIzer\'s card (A100-PCIe-40GB) streams at most {PCIE_GBPS:.0f} GB/s. N x K is the '
+          f'weight matrix; broken = priced below {BROKEN_W:.0f} W above idle.')
+    pc.show(G[['model', 'N', 'K', 'per_pass', 'weights_mb', 'energaizer_us', 'energaizer_gb_per_s',
+               'power_w', 'w_above_idle', 'mj_per_gb', 'broken']], digits=1)
+    mm_rows = []
+    for q in passes:
+        if q['role'] != 'fit' or q['kind'] != 'decode':
+            continue
+        g = G[G.model == q['model']]
+        gb = float((g.per_pass * g.weights_mb).sum()) / 1000.0
+        mm = q['entries'][q['entries'].cls == 'mm']
+        real_ms = float(sum(v for k, v in q['real_ops'].items() if pc._label_class(k) == 'mm'))
+        e_ms = float(mm.ms.sum())
+        mm_rows.append(dict(model=q['model'], case=q['case'], weights_gb=gb,
+                            real_mm_ms=real_ms, energaizer_mm_ms=e_ms,
+                            real_gb_per_s=gb / (real_ms / 1000.0) if real_ms > 0 else np.nan,
+                            energaizer_gb_per_s=gb / (e_ms / 1000.0) if e_ms > 0 else np.nan,
+                            energaizer_mj_per_gb=float(mm.dyn_mj.sum()) / gb if gb else np.nan))
+    MM = pd.DataFrame(mm_rows)
+    MM.to_csv(os.path.join(a.out, 'decode_mm_by_model.csv'), index=False)
+    pc.show(MM, 'all decode matrix multiplies of the kernel check: real (profiler) vs EnergAIzer',
+            digits=1)
 
     # ---- verdict, and the next step
     pc.banner('RESULT')
     print(f"uncorrected EnergAIzer time: worst pass {worst['uncorrected']:.0f}% off")
-    print(f"the multiplier (previous correction): check A worst {worst['mult_own']:.1f}%, "
+    print(f"the multiplier (first correction): check A worst {worst['mult_own']:.1f}%, "
           f"check B worst {worst['mult_loo']:.1f}%")
-    print(f'fixed-cost model fitted on all models: overhead {1000 * card.overhead_ms:.1f} us, '
-          f'floor {1000 * card.floor_ms:.1f} us per kernel')
+    print(f'fixed-cost model: overhead {1000 * overhead_ms:.1f} us (from EnergAIzer); fitted on '
+          f'all models, floor {1000 * card.floor_ms:.1f} us per kernel')
     for label, key in (('check A, other pass sizes, own fit', 'own'),
                        ('check B, other models\' fit (leave one out)', 'loo')):
         verdict = 'HOLDS' if worst[key] <= TOL_PCT else 'DOES NOT HOLD'
@@ -452,6 +489,10 @@ def main():
               f'(limit {TOL_PCT:.0f}%)')
     print(f"fixed-cost fit over all models, on the held-out sizes: worst pass "
           f"{worst['card']:.1f}% off (not a held-out-model test)")
+    if len(dsum):
+        print(f'decode energy per model, EnergAIzer vs real: {dsum.err_energy_pct.min():+.1f} to '
+              f'{dsum.err_energy_pct.max():+.1f}% before the patch, '
+              f'{dsum.err_patched_pct.min():+.1f} to {dsum.err_patched_pct.max():+.1f}% after')
     worst_rows = P.loc[P.err_loo_pct.abs().sort_values(ascending=False).index[:3],
                        ['model', 'case', 'err_mult_loo_pct', 'err_own_pct', 'err_loo_pct']]
     pc.show(worst_rows, 'the three worst passes for check B', digits=1)

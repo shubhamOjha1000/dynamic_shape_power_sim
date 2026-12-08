@@ -842,13 +842,20 @@ class KernelTimeSwap:
       (overhead_ms) the real card does not pay, and floor_ms is what the real card spends
       on a kernel that does almost nothing. A plain factor cannot remove a fixed cost:
       fitted at 512 tokens, it made every model's 128-token prefill 31-41% too slow.
+      The same CSV may carry an energy patch (gemm_mj_per_gb > 0): EnergAIzer prices some
+      decode GEMM shapes at about its idle power, so they get no energy above idle
+      (OLMo-2-7B's 4096 x 4096, a third of its weights). A decode-sized GEMM (M <= 16)
+      priced below broken_w above idle gets its weights' GB x gemm_mj_per_gb instead.
     """
 
     CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
+    FIXED = ('overhead_ms', 'floor_ms', 'gemm_mj_per_gb', 'broken_w')   # one value per CSV
+    DECODE_M_MAX = 16
 
-    def __init__(self, overhead_ms=0.0, floor_ms=0.0):
+    def __init__(self, overhead_ms=0.0, floor_ms=0.0, gemm_mj_per_gb=0.0, broken_w=0.0):
         self.rows, self.factor = [], {}
         self.overhead_ms, self.floor_ms = float(overhead_ms), float(floor_ms)
+        self.gemm_mj_per_gb, self.broken_w = float(gemm_mj_per_gb), float(broken_w)
 
     def add(self, kind, case, table):
         """table: one kernel-check case, indexed by op label, with real_gpu_ms and
@@ -875,16 +882,33 @@ class KernelTimeSwap:
         work = np.maximum(np.asarray(t_ms, dtype=float) - self.overhead_ms, 0.0)
         return self.floor_ms + f * work
 
+    def broken(self, cls, m, t_ms, dyn_mj):
+        """True where EnergAIzer prices a decode-sized GEMM (class mm, M <= 16) below
+        broken_w above its idle floor: a broken table row. Numbers or arrays."""
+        t, d = np.asarray(t_ms, dtype=float), np.asarray(dyn_mj, dtype=float)
+        m = np.asarray(m, dtype=float)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            w_above_idle = np.where(t > 0, d / t, np.inf)
+        return ((self.gemm_mj_per_gb > 0) & (np.asarray(cls) == 'mm') & (m >= 1)
+                & (m <= self.DECODE_M_MAX) & (w_above_idle < self.broken_w))
+
+    def dyn_mj(self, cls, m, n, k, t_ms, dyn_mj):
+        """Energy above idle (mJ): EnergAIzer's, except that a broken decode GEMM gets its
+        N x K bf16 weights' GB x gemm_mj_per_gb."""
+        fixed = self.gemm_mj_per_gb * 2.0 * np.asarray(n, float) * np.asarray(k, float) / 1e9
+        return np.where(self.broken(cls, m, t_ms, dyn_mj), fixed, np.asarray(dyn_mj, float))
+
     @classmethod
     def from_csv(cls, path):
         """Numbers fitted elsewhere: a CSV with kind, kernel_class and time_factor, and
-        optionally overhead_ms and floor_ms (one value, repeated on every row)."""
+        optionally overhead_ms, floor_ms, gemm_mj_per_gb and broken_w (one value each,
+        repeated on every row)."""
         df = pd.read_csv(path)
         missing = {'kind', 'kernel_class', 'time_factor'} - set(df.columns)
         if missing:
             raise SystemExit(f'{path} has no column(s) {sorted(missing)}')
         fixed = []
-        for col in ('overhead_ms', 'floor_ms'):
+        for col in cls.FIXED:
             if col in df.columns and df[col].nunique() > 1:
                 raise SystemExit(f'{path}: {col} differs between rows')
             fixed.append(float(df[col].iloc[0]) if col in df.columns else 0.0)
@@ -907,8 +931,13 @@ class KernelTimeSwap:
         def price_kernel(predictor, q, op, tag='', extras=None, idle_w=eng.IDLE_W):
             t_ms, _p, e_j = orig(predictor, q, op, tag, extras, idle_w)
             kind = 'decode' if tag.partition('+')[0].endswith('decode') else 'prefill'
-            t2 = max(float(swap.kernel_ms(kind, _entry_class(q, op), t_ms)), 1e-4)
-            e2 = (e_j - idle_w * t_ms / 1000.0) + idle_w * t2 / 1000.0   # same energy above idle
+            cls = _entry_class(q, op)
+            t2 = max(float(swap.kernel_ms(kind, cls, t_ms)), 1e-4)
+            dyn_j = e_j - idle_w * t_ms / 1000.0                     # energy above idle, kept
+            if swap.gemm_mj_per_gb > 0 and cls == 'mm':
+                dyn_j = float(swap.dyn_mj(cls, q.get('dimM', 0), q.get('dimN', 0),
+                                          q.get('dimK', 0), t_ms, 1000.0 * dyn_j)) / 1000.0
+            e2 = dyn_j + idle_w * t2 / 1000.0
             return t2, e2 / (t2 / 1000.0), e2
 
         price_kernel.time_swap = True

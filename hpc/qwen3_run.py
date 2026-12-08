@@ -80,8 +80,9 @@ def llm_templates(shape, extras_on):
 
 
 def sim_pass_ops(rw, xs, gee, lut_idle_w, labels, piece, unpriced=None):
-    """The simulator's kernels for one pass: the op each stands for, EnergAIzer's time and
-    its energy above EnergAIzer's idle floor (mJ)."""
+    """The simulator's kernels for one pass: the op each stands for, EnergAIzer's time, its
+    energy above EnergAIzer's idle floor (mJ), its kernel class as KernelTimeSwap sees it,
+    and for a GEMM its M, N, K (0 otherwise)."""
     from dynshape.mixed import build_iteration_kernels_tagged
     rows, i = [], 0
     for (q, op), tag in build_iteration_kernels_tagged(rw, [piece], fuse_linear=False,
@@ -99,7 +100,12 @@ def sim_pass_ops(rw, xs, gee, lut_idle_w, labels, piece, unpriced=None):
             if unpriced is not None:
                 unpriced[(op[0], type(exc).__name__)] += 1
             t_ms = dyn = np.nan
-        rows.append(dict(op=label, entry=name or op[0], ms=t_ms, dyn_mj=dyn))
+        gemm = bool(op) and op[0] == 'gemm'
+        rows.append(dict(op=label, entry=name or op[0], ms=t_ms, dyn_mj=dyn,
+                         kclass=pc._entry_class(q, op),
+                         gemm_m=int(q.get('dimM', 0)) if gemm else 0,
+                         gemm_n=int(q.get('dimN', 0)) if gemm else 0,
+                         gemm_k=int(q.get('dimK', 0)) if gemm else 0))
     return pd.DataFrame(rows)
 
 
@@ -351,6 +357,9 @@ def simulate(args):
             print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one '
                   'real pass. Every simulated kernel gets its time x factor and keeps its energy '
                   'above idle (applied from the simulation below on; sections 5-6 are unchanged).')
+        if SWAP.gemm_mj_per_gb > 0:
+            print(f'Energy patch: a decode GEMM EnergAIzer prices below {SWAP.broken_w:.0f} W '
+                  f'above idle gets {SWAP.gemm_mj_per_gb:.1f} mJ per GB of its weights.')
         pc.show(SWAP.table, digits=3)
 
     # ---- section 6, CPU half: the simulator's energy for the same passes
