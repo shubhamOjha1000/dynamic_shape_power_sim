@@ -67,6 +67,42 @@ EXTRA_OP = {'embed_lookup': 'aten::index_select', 'arange_q': 'aten::arange',
             'merge_heads_copy': 'aten::copy_', 'repeat_kv': 'aten::copy_'}
 
 
+def llm_templates(shape, extras_on):
+    """(rewriter, extras, template op labels) for one LLM shape, templates under templates/."""
+    from dynshape import ShapeRewriter, write_llama_templates, llama_extras
+    from dynshape.llama import ANCHORS, llama_template_labeled
+    tdir = f'templates/{shape.name}'
+    write_llama_templates(shape, tdir)
+    rw = ShapeRewriter.from_dir(tdir, model=shape.name, b0=ANCHORS[0][0], s0=ANCHORS[0][1])
+    xs = llama_extras(shape) if extras_on else None
+    labels = [lab for _e, lab in llama_template_labeled(shape, ANCHORS[0][0], ANCHORS[0][1])]
+    return rw, xs, labels
+
+
+def sim_pass_ops(rw, xs, gee, lut_idle_w, labels, piece, unpriced=None):
+    """The simulator's kernels for one pass: the op each stands for, EnergAIzer's time and
+    its energy above EnergAIzer's idle floor (mJ)."""
+    from dynshape.mixed import build_iteration_kernels_tagged
+    rows, i = [], 0
+    for (q, op), tag in build_iteration_kernels_tagged(rw, [piece], fuse_linear=False,
+                                                       extras=xs):
+        name = tag.partition('+')[2]
+        if name:
+            label = EXTRA_OP.get(name, name)
+        else:
+            label = labels[i]
+            i += 1
+        try:
+            t_ms, _p, e_j = gee.predict(q, op)
+            dyn = 1000.0 * e_j - lut_idle_w * t_ms
+        except Exception as exc:
+            if unpriced is not None:
+                unpriced[(op[0], type(exc).__name__)] += 1
+            t_ms = dyn = np.nan
+        rows.append(dict(op=label, entry=name or op[0], ms=t_ms, dyn_mj=dyn))
+    return pd.DataFrame(rows)
+
+
 def traffic_fns(settings, shape, kv_blocks):
     conds = settings['CONDITIONS']
 
@@ -266,28 +302,15 @@ def simulate(args):
         return Piece(kind=kind, request_id=0, tokens=tokens, context=ctx)
 
     def sim_ops(piece):
-        """The simulator's kernels for one pass: the op each stands for, EnergAIzer's time
-        and its energy above EnergAIzer's idle floor."""
-        rows, i = [], 0
-        for (q, op), tag in build_iteration_kernels_tagged(rw, [piece], fuse_linear=False,
-                                                           extras=XS):
-            name = tag.partition('+')[2]
-            if name:
-                label = EXTRA_OP.get(name, name)
-            else:
-                label = TEMPLATE_LABELS[i]
-                i += 1
-            try:
-                t_ms, _p, e_j = gee.predict(q, op)
-                dyn = 1000.0 * e_j - LUT_IDLE_W * t_ms
-            except Exception as exc:
-                unpriced[(op[0], type(exc).__name__)] += 1
-                t_ms = dyn = np.nan
-            rows.append(dict(op=label, entry=name or op[0], ms=t_ms, dyn_mj=dyn))
-        return pd.DataFrame(rows)
+        return sim_pass_ops(rw, XS, gee, LUT_IDLE_W, TEMPLATE_LABELS, piece, unpriced)
 
     OPCHECK, KTOTALS = [], []
-    SWAP = pc.KernelTimeSwap() if args.real_kernel_times else None
+    if args.real_kernel_times and args.kernel_time_factors:
+        raise SystemExit('use REAL_KERNEL_TIMES=1 or KERNEL_TIME_FACTORS=..., not both')
+    if args.kernel_time_factors:          # factors fitted elsewhere (hpc/calibrate.py)
+        SWAP = pc.KernelTimeSwap.from_csv(args.kernel_time_factors)
+    else:                                 # factors from this run's own kernel check
+        SWAP = pc.KernelTimeSwap() if args.real_kernel_times else None
     for c in m['opcheck_raw']:
         t0 = time.time()
         r = c['ops']
@@ -297,7 +320,7 @@ def simulate(args):
         t = r.join(sg, how='outer').fillna(0.0)
         t['diff'] = t.real_ops - t.sim_entries
         t = t.sort_values('real_gpu_ms', ascending=False)
-        if SWAP is not None:
+        if args.real_kernel_times:
             SWAP.add(c['kind'], c['case'], t)
         OPCHECK.append(t.reset_index().assign(case=c['case']))
         KTOTALS.append(dict(case=c['case'], real_ops=float(t.real_ops.sum()),
@@ -316,7 +339,9 @@ def simulate(args):
     pc.show(KTOTALS, digits=2)
     print(f'entries EnergAIzer could not price: {dict(unpriced) or "none"}')
     if SWAP is not None:
-        pc.banner('DIAGNOSTIC RUN: kernel times from the profiler, energies from EnergAIzer')
+        src = (f'from {args.kernel_time_factors}' if args.kernel_time_factors
+               else 'from this run\'s profiler')
+        pc.banner(f'DIAGNOSTIC RUN: kernel times corrected {src}, energies from EnergAIzer')
         print('time_factor = real GPU ms / EnergAIzer ms for that class of kernel in one real '
               'pass. Every simulated kernel gets its time x factor and keeps its energy above '
               'idle (applied from the simulation below on; sections 5-6 are unchanged).')
@@ -354,7 +379,10 @@ def simulate(args):
     HOST, HOSTDATA = pc.fit_host(m['real_runs'], RUN, settings['HOST_TIME'],
                                  settings['HOST_WAIT_W'])
     FLOOR, FLOORS = pc.idle_floors(m['real_runs'], RUN, IDLE_W, m['have_energy'])
-    suffix = '_real_kernel_times' if SWAP is not None else ''
+    if args.kernel_time_factors:
+        suffix = '_factors_' + os.path.splitext(os.path.basename(args.kernel_time_factors))[0]
+    else:
+        suffix = '_real_kernel_times' if SWAP is not None else ''
     OUT = os.path.join(args.run_dir, 'compare_out' + suffix)
     os.makedirs(OUT, exist_ok=True)
     if SWAP is not None:
@@ -365,7 +393,8 @@ def simulate(args):
         IDLE_W=IDLE_W, LUT_IDLE_W=LUT_IDLE_W, HOST=HOST, FLOOR=FLOOR,
         have_energy=m['have_energy'], sched_for=sched_for, make_traffic=make_traffic,
         engine_kwargs={'model': MC}, bucketing=bucketing, OUT=OUT, run_dir=args.run_dir,
-        SIM_LABEL=('simulator, profiler kernel times' if SWAP is not None
+        SIM_LABEL=('simulator, factors from file' if args.kernel_time_factors
+                   else 'simulator, profiler kernel times' if SWAP is not None
                    else 'simulator, its own clock'))
     SUMMARY, SIM, REAL_TR, PRED_TR, STEPS = pc.compare(S)
     SERIES, CORR = pc.plot_all(S, SUMMARY, SIM, REAL_TR, PRED_TR, STEPS)
@@ -390,7 +419,9 @@ def simulate(args):
         'idle_w': IDLE_W, 'idle_mhz': clk.get('idle_mhz'),
         'idle_w_at_target_clock': clk['warm_idle_w'],
         'load_mhz': clk['load_mhz'], 'lut_idle_w': LUT_IDLE_W, 'plot_dt_s': settings['PLOT_DT_S'],
-        'kernel_times': 'profiler, per class (diagnostic)' if SWAP is not None else 'EnergAIzer'}
+        'kernel_times': (f'factors from {args.kernel_time_factors}' if args.kernel_time_factors
+                         else 'profiler, per class (diagnostic)' if SWAP is not None
+                         else 'EnergAIzer')}
     pc.export(S, SIM, REAL_TR, PRED_TR, SUMMARY, STEPS, SERIES, tables, settings_row,
               f'{SHAPE.name}_sim_vs_real{suffix}.zip')
     pc.headline(SUMMARY, CORR)

@@ -101,6 +101,11 @@ The template counts come from transformers 4.57.6's source and have not been che
 - To run only some conditions: `CONDITIONS=light bash hpc/run.sh gpt2`.
 - To redo only the CPU half, for example after a simulator change: `bash hpc/run.sh simulate /scratch/$USER/powersim/runs/gpt2_<time>`. The GPU measurements are reused.
 - A diagnostic, for LLM runs only: `REAL_KERNEL_TIMES=1 bash hpc/run.sh simulate <run_dir>`. It reruns the simulator with each kernel's time set to what the profiler measured on the real GPU, with one factor per kernel class (matrix multiply, attention matrix multiply, softmax, elementwise) and pass kind. It keeps EnergAIzer's energy above idle. Results go to `compare_out_real_kernel_times/` and `<model>_sim_vs_real_real_kernel_times.zip`; the factors are in `kernel_time_factors.csv`. If the yellow line now matches the black one in both time and height, EnergAIzer's kernel times were the error.
+- To check whether those factors hold on data they were not fitted to, run `bash hpc/run.sh calibrate` (CPU). With no run folders given, it takes the newest run of each LLM.
+  - Check A applies each model's factors to its other pass sizes.
+  - Check B predicts each model with the median factors of the other models.
+  - It also prints an energy table: energy per pass, and mJ per GB of weights for decode.
+  - It writes `card_factors.csv` and one `loo_factors_<model>.csv` per model into `runs/calibration_<time>/`. The log ends with the commands that rerun each whole trace with its leave-one-out file: `KERNEL_TIME_FACTORS=<file> bash hpc/run.sh simulate <run_dir>`.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab

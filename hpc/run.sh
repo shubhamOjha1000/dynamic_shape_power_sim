@@ -10,7 +10,9 @@
 #   bash hpc/run.sh olmo2-13b          ... allenai/OLMo-2-1124-13B
 #   bash hpc/run.sh phi4               ... microsoft/phi-4
 #   bash hpc/run.sh simulate RUN_DIR   redo only the CPU half of an earlier run
-#     (REAL_KERNEL_TIMES=1 in front: LLM runs only, the simulator with the profiler's kernel times)
+#     (REAL_KERNEL_TIMES=1 in front: LLM runs only, the simulator with the profiler's kernel times;
+#      KERNEL_TIME_FACTORS=<csv> in front: the same with factors from calibrate)
+#   bash hpc/run.sh calibrate [RUN_DIR ...]   held-out checks of those factors over the LLM runs (CPU)
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -23,8 +25,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|simulate) ;; *)
-  sed -n '2,19p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|simulate|calibrate) ;; *)
+  sed -n '2,21p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -102,16 +104,43 @@ simulate)
     *) MODEL="${MODEL:?set MODEL=gpt2 or MODEL=qwen3 for this folder}"; name="$MODEL" ;;
   esac
   sim_t="${SIM_TIME:-$sim_t}"
+  if [ "${REAL_KERNEL_TIMES:-0}" = 1 ] && [ -n "${KERNEL_TIME_FACTORS:-}" ]; then
+    echo "set REAL_KERNEL_TIMES=1 or KERNEL_TIME_FACTORS=..., not both"; exit 1
+  fi
   if [ "${REAL_KERNEL_TIMES:-0}" = 1 ]; then
     [ "$MODEL" = qwen3 ] || { echo "REAL_KERNEL_TIMES=1 is for the LLM runs, not $MODEL"; exit 1; }
     name="$name-realtimes"
     echo "diagnostic: profiler kernel times; results in $RUN_DIR/compare_out_real_kernel_times/"
+  fi
+  if [ -n "${KERNEL_TIME_FACTORS:-}" ]; then
+    [ "$MODEL" = qwen3 ] || { echo "KERNEL_TIME_FACTORS is for the LLM runs, not $MODEL"; exit 1; }
+    [ -f "$KERNEL_TIME_FACTORS" ] || { echo "no file $KERNEL_TIME_FACTORS"; exit 1; }
+    KERNEL_TIME_FACTORS="$(cd "$(dirname "$KERNEL_TIME_FACTORS")" && pwd)/$(basename "$KERNEL_TIME_FACTORS")"
+    export KERNEL_TIME_FACTORS
+    stem="$(basename "$KERNEL_TIME_FACTORS" .csv)"
+    name="$name-factors"
+    echo "kernel times corrected with $KERNEL_TIME_FACTORS; results in $RUN_DIR/compare_out_factors_$stem/"
   fi
   sid=$(jobid "$(sbatch --parsable --job-name="ps-$name-simulate" --time="$sim_t" \
          --output="$RUN_DIR/%x-%j.out" \
          --export="ALL,REPO_DIR=$REPO_DIR,MODEL=$MODEL,RUN_DIR=$RUN_DIR" "$HERE/simulate.SBATCH")")
   echo "$name simulate job $sid on $RUN_DIR"
   echo "  log: $RUN_DIR/ps-$name-simulate-$sid.out"
+  ;;
+
+calibrate)
+  shift
+  dirs=()
+  for d in "$@"; do
+    [ -f "$d/measure.pkl" ] || { echo "no measure.pkl in $d"; exit 1; }
+    dirs+=("$(cd "$d" && pwd)")
+  done
+  CAL_DIR="$RUNS_DIR/calibration_$stamp"; mkdir -p "$CAL_DIR"
+  id=$(jobid "$(sbatch --parsable --output="$CAL_DIR/%x-%j.out" \
+        --export=ALL,REPO_DIR="$REPO_DIR",CAL_DIR="$CAL_DIR" "$HERE/calibrate.SBATCH" \
+        ${dirs[@]+"${dirs[@]}"})")
+  echo "calibrate job $id (CPU) on ${#dirs[@]} run folders (0 = the newest of each LLM mode)"
+  echo "  log: $CAL_DIR/ps-calibrate-$id.out   (ends with RESULT, then the next commands)"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"

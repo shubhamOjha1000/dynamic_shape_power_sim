@@ -21,6 +21,8 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}" MKL_NUM_THREADS="${SLURM_CPUS
 ARGS=(simulate --run-dir "$RUN_DIR" --art-dir "$ART_DIR")
 # REAL_KERNEL_TIMES=1: the diagnostic with the profiler's kernel times (compare_out_real_kernel_times/)
 if [ "${REAL_KERNEL_TIMES:-0}" = 1 ]; then ARGS+=(--real-kernel-times); fi
+# KERNEL_TIME_FACTORS=<csv>: the same correction with factors from hpc/calibrate.py
+if [ -n "${KERNEL_TIME_FACTORS:-}" ]; then ARGS+=(--kernel-time-factors "$KERNEL_TIME_FACTORS"); fi
 
 "$SING" exec --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
   source /ext3/env.sh

@@ -90,6 +90,9 @@ def parse_args(doc):
     p.add_argument('--real-kernel-times', action='store_true',
                    help='simulate only, qwen3_run.py: kernel times from the profiler, energies '
                         'from EnergAIzer (a diagnostic; see KernelTimeSwap)')
+    p.add_argument('--kernel-time-factors', default='',
+                   help='simulate only, qwen3_run.py: the same correction with factors from a '
+                        'CSV (kind, kernel_class, time_factor), e.g. from hpc/calibrate.py')
     a = p.parse_args()
     a.run_dir = os.path.abspath(a.run_dir)
     os.makedirs(os.path.join(a.run_dir, 'tmp'), exist_ok=True)
@@ -790,12 +793,14 @@ class Bucketing:
 
 
 def _label_class(label):
-    """Kernel class of a profiler op label (aten::mm, aten::bmm, aten::_softmax, ...)."""
-    if 'softmax' in label:
+    """Kernel class of a profiler op label (aten::mm, aten::bmm, aten::_softmax, ...).
+    torch 2.15 on Torch labels some batched GEMMs `_native::bmm_triton_0`: still bmm."""
+    name = label.split('::')[-1]
+    if 'softmax' in name:
         return 'softmax'
-    if label.endswith('bmm'):
+    if 'bmm' in name:
         return 'bmm'
-    if label.endswith('mm'):                     # aten::mm, aten::addmm
+    if name in ('mm', 'addmm') or name.startswith(('mm_', 'addmm_')):
         return 'mm'
     return 'elementwise'
 
@@ -856,6 +861,25 @@ class KernelTimeSwap:
     @property
     def table(self):
         return pd.DataFrame(self.rows)
+
+    def corrected_ms(self, kind, ms_by_class):
+        """A pass's GPU time with these factors, from EnergAIzer ms per kernel class."""
+        return sum(ms * self.factor.get((kind, c), 1.0) for c, ms in ms_by_class.items())
+
+    @classmethod
+    def from_csv(cls, path):
+        """Factors fitted elsewhere: a CSV with kind, kernel_class and time_factor."""
+        df = pd.read_csv(path)
+        missing = {'kind', 'kernel_class', 'time_factor'} - set(df.columns)
+        if missing:
+            raise SystemExit(f'{path} has no column(s) {sorted(missing)}')
+        swap = cls()
+        for r in df.itertuples():
+            swap.factor[(r.kind, r.kernel_class)] = float(r.time_factor)
+            swap.rows.append(dict(kind=r.kind, case=os.path.basename(path),
+                                  kernel_class=r.kernel_class, real_gpu_ms=np.nan,
+                                  energaizer_ms=np.nan, time_factor=float(r.time_factor)))
+        return swap
 
     def install(self):
         """Wrap dynshape.engine.price_kernel, which the engine and compare() both call."""
