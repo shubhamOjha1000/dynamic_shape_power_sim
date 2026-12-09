@@ -8,11 +8,11 @@
 # The energy test's report (hpc/energy_report.py, CPU only, reads files): starts when every other
 # job of `bash hpc/run.sh energy` has ended, whatever their result (afterany), and says what is
 # missing. Arguments: --pair OLD_DIR NEW_DIR LABEL ... --new-model LABEL (run.sh passes them).
+# BENCH_DIR and FIT_DIR are needed unless the arguments include --models-only (run.sh heldout).
 set -euo pipefail
 : "${REPO_DIR:?submit with: bash hpc/run.sh energy}"
-: "${BENCH_DIR:?submit with: bash hpc/run.sh energy}"
-: "${FIT_DIR:?submit with: bash hpc/run.sh energy}"
 : "${REPORT_DIR:?submit with: bash hpc/run.sh energy}"
+BENCH_DIR="${BENCH_DIR:-}"; FIT_DIR="${FIT_DIR:-}"; export BENCH_DIR FIT_DIR
 source "$REPO_DIR/hpc/config.sh"
 echo "host $(hostname) | job ${SLURM_JOB_ID:-?} | $(date)"
 

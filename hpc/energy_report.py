@@ -3,24 +3,27 @@ The energy test's report (CPU only): everything `bash hpc/run.sh energy` produce
 from files, with one verdict at the end.
 
     python hpc/energy_report.py --bench-dir DIR --fit-dir DIR [--cards-dir DIR] \
-        --pair OLD_DIR NEW_DIR LABEL [--pair ...] [--new-model LABEL] --out DIR
+        --pair OLD_DIR NEW_DIR LABEL [--pair ...] [--new-model LABEL[,LABEL...]] --out DIR
+    python hpc/energy_report.py --models-only --pair ... --new-model LABEL,LABEL --out DIR
 
 A pair is one model's whole-trace comparison before and after the card's energy model: two
 compare_out* folders of the same run, the old one with EnergAIzer's energies (and the GEMM patch),
 the new one with energy_loo_<model>.csv (the five LLMs: a fit without that model's weight shapes)
-or energy_card.csv (the unseen model, --new-model). Both use the same kernel-time correction.
+or energy_card.csv (an unseen model, --new-model). Both use the same kernel-time correction.
 
 Sections: the bench's health; the idle floor's drift and heat; the gap test; the spread between
 cards (the --quick benches on other A100s against the main one, and which cards the runs used);
-the fit and its held-out checks; the split of the profiled passes; each model's pass check with
-the new energies; the traces old vs new, in total, by phase (steps with prefill / decode-only
-steps; the simulator on the real steps and on its own clock) and per spiky burst.
+the fit and its held-out checks; the split of the profiled passes; each model's kernel check and
+pass check with the new energies; the traces old vs new, in total, by phase (steps with prefill /
+decode-only steps; the simulator on the real steps and on its own clock) and per spiky burst.
 
 VERDICT: the new model holds if, for every model, the energy above idle of both phases (summed
 over the three conditions, the simulator on the real steps) is within +-5% of the real card.
 The log ends with ENERGY REPORT DONE.
 --prefix P reads the fit's P_card.csv and P_loo_*.csv (default energy); --old-label says what the
 old folders are (run.sh energy-cold: the first card model's traces, not EnergAIzer's).
+--models-only (run.sh heldout: models measured after the fit, priced by the frozen card model):
+no bench or fit sections, only the cards the runs used, sections 7-9 and the verdict.
 """
 
 import argparse
@@ -50,6 +53,36 @@ def read_json(path):
         return {}
     with open(path) as f:
         return json.load(f)
+
+
+def canon(label):
+    """One name for the profiler's and the simulator's label of the same op (as calibrate.py):
+    torch 2.15 on Torch labels some batched GEMMs `_native::bmm_triton_0`, the embedding gather."""
+    name = str(label).split('::')[-1]
+    if 'bmm' in name:
+        return 'aten::bmm'
+    if name in ('gather', 'index_select'):
+        return 'aten::index_select'
+    return str(label)
+
+
+def kernel_check(cdir):
+    """The simulate job's kernel check (opcheck.csv): per profiled pass, the real ops against
+    the template's entries, op by op once the known relabels are merged."""
+    O = read_csv(os.path.join(cdir, 'opcheck.csv'))
+    if O is None or O.empty or not {'real_ops', 'sim_entries', 'case'} <= set(O.columns):
+        return pd.DataFrame()
+    col = 'op' if 'op' in O.columns else O.columns[0]
+    O = O.assign(op=O[col].map(canon))
+    g = O.groupby(['case', 'op'])[['real_ops', 'sim_entries']].sum().reset_index()
+    g['d'] = g.real_ops - g.sim_entries
+    rows = []
+    for case, sub in g.groupby('case', sort=False):
+        bad = sub[sub.d.abs() > 0.01]
+        rows.append(dict(case=case, real_ops=float(sub.real_ops.sum()),
+                         sim_entries=float(sub.sim_entries.sum()), ops_differ=len(bad),
+                         which=', '.join(f'{r.op} ({r.d:+.0f})' for r in bad.head(8).itertuples())))
+    return pd.DataFrame(rows)
 
 
 def iterations(cdir, prefix, cond):
@@ -136,23 +169,10 @@ def burst_peaks(cdir):
     return P.groupby('burst')[['real_dyn_w', 'sim_same_steps_dyn_w', 'sim_dyn_w']].max().reset_index()
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--bench-dir', required=True)
-    p.add_argument('--fit-dir', required=True)
-    p.add_argument('--cards-dir', default='')
-    p.add_argument('--pair', nargs=3, action='append', default=[],
-                   metavar=('OLD_DIR', 'NEW_DIR', 'LABEL'))
-    p.add_argument('--new-model', default='', help='the LABEL of the model nothing was fitted on')
-    p.add_argument('--out', required=True)
-    p.add_argument('--prefix', default=os.environ.get('FIT_PREFIX') or 'energy')
-    p.add_argument('--old-label', default='EnergAIzer energies',
-                   help='what the OLD_DIR traces are')
-    a = p.parse_args()
+def card_sections(a, problems):
+    """Sections 1-6: the bench, idle and heat, the gap test, the cards, the fit, the split.
+    Returns the UUIDs of the benched cards."""
     card_csv = f'{a.prefix}_card.csv'
-    os.makedirs(a.out, exist_ok=True)
-    problems = []
 
     # ---- 1. the bench
     pc.banner('1. The bench')
@@ -237,19 +257,6 @@ def main():
             print(f'cards differ by {100 * (C.all_ratio.max() / C.all_ratio.min() - 1):.1f}% '
                   f'(max/min of the medians), idle {C.idle_w.min():.1f}-{C.idle_w.max():.1f} W')
     bench_uuids = set(C.uuid.dropna()) if len(C) else set()
-    runs = []
-    for old, new, label in a.pair:
-        for d in (new, old):
-            st = read_csv(os.path.join(d, 'settings.csv'))
-            if st is not None:
-                s = st.iloc[0]
-                runs.append(dict(model=label, host=s.get('host'), uuid=s.get('gpu_uuid'),
-                                 idle_w=s.get('idle_w'), idle_w_after=s.get('idle_w_after', np.nan),
-                                 idle_temp_c=s.get('idle_temp_c', np.nan),
-                                 bench_on_same_card=s.get('gpu_uuid') in bench_uuids))
-                break
-    if runs:
-        pc.show(pd.DataFrame(runs), 'the cards the LLM runs were measured on', digits=2)
 
     # ---- 5. the fit
     pc.banner('5. The fit and its held-out checks')
@@ -285,16 +292,71 @@ def main():
                    'err_rest_new_pct']], digits=1)
     else:
         print('no split.csv (read the fit log)')
+    return bench_uuids
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--bench-dir', default='')
+    p.add_argument('--fit-dir', default='')
+    p.add_argument('--cards-dir', default='')
+    p.add_argument('--pair', nargs=3, action='append', default=[],
+                   metavar=('OLD_DIR', 'NEW_DIR', 'LABEL'))
+    p.add_argument('--new-model', default='',
+                   help='the LABEL of the model nothing was fitted on (a comma list for several)')
+    p.add_argument('--models-only', action='store_true',
+                   help='no bench or fit sections: models priced by an earlier, frozen card model')
+    p.add_argument('--out', required=True)
+    p.add_argument('--prefix', default=os.environ.get('FIT_PREFIX') or 'energy')
+    p.add_argument('--old-label', default='EnergAIzer energies',
+                   help='what the OLD_DIR traces are')
+    a = p.parse_args()
+    if not a.models_only and not (a.bench_dir and a.fit_dir):
+        p.error('--bench-dir and --fit-dir are needed (or --models-only)')
+    new_models = {m.strip() for m in a.new_model.split(',') if m.strip()}
+    os.makedirs(a.out, exist_ok=True)
+    problems = []
+
+    bench_uuids = set() if a.models_only else card_sections(a, problems)
+    if a.models_only:
+        pc.banner('The cards the runs were measured on')
+    runs = []
+    for old, new, label in a.pair:
+        for d in (new, old):
+            st = read_csv(os.path.join(d, 'settings.csv'))
+            if st is not None:
+                s = st.iloc[0]
+                r = dict(model=label, host=s.get('host'), uuid=s.get('gpu_uuid'),
+                         idle_w=s.get('idle_w'), idle_mhz=s.get('idle_mhz', np.nan),
+                         idle_w_after=s.get('idle_w_after', np.nan),
+                         idle_temp_c=s.get('idle_temp_c', np.nan))
+                if not a.models_only:
+                    r['bench_on_same_card'] = s.get('gpu_uuid') in bench_uuids
+                runs.append(r)
+                break
+    if runs:
+        pc.show(pd.DataFrame(runs), 'the cards the LLM runs were measured on', digits=2)
 
     # ---- 7-9. each model
-    trace_rows, phase_rows, verdict = [], [], []
+    trace_rows, phase_rows, kernel_rows, verdict = [], [], [], []
     for old, new, label in a.pair:
-        tag = ' (UNSEEN MODEL)' if label == a.new_model else ''
-        pc.banner(f'7. {label}{tag}: pass check with the new energies')
+        tag = ' (UNSEEN MODEL)' if label in new_models else ''
+        pc.banner(f'7. {label}{tag}: kernel check, and pass check with the new energies')
         if not os.path.isdir(new) or read_csv(os.path.join(new, 'summary.csv')) is None:
-            problems.append(f'{label}: no new results in {new} (read its simulate log)')
+            problems.append(f'{label}: no new results in {new} (read its fetch, measure and '
+                            'simulate logs)')
             print(f'missing: {new}')
             continue
+        K = kernel_check(new)
+        if len(K):
+            pc.show(K, 'real ops per profiled pass vs the template (relabels merged); '
+                    'ops_differ > 0: the template misses or adds kernels', digits=1)
+            kernel_rows.append(K.assign(model=label))
+            n_bad = int(K.ops_differ.sum())
+            if n_bad:
+                problems.append(f'{label}: the template and the real passes differ in {n_bad} '
+                                'ops (section 7)')
         pcheck = read_csv(os.path.join(new, 'pass_check.csv'))
         if pcheck is not None and 'err_model_pct' in pcheck.columns:
             pc.show(pcheck[['case', 'gpu_work_mj', 'sim_mj', 'err_pct', 'sim_model_mj',
@@ -347,6 +409,8 @@ def main():
         pd.DataFrame(trace_rows).to_csv(os.path.join(a.out, 'report_traces.csv'), index=False)
     if phase_rows:
         pd.concat(phase_rows).to_csv(os.path.join(a.out, 'report_phases.csv'), index=False)
+    if kernel_rows:
+        pd.concat(kernel_rows).to_csv(os.path.join(a.out, 'report_kernels.csv'), index=False)
 
     # ---- verdict
     pc.banner('VERDICT (new model, energy above idle per phase, summed over the conditions)')
@@ -354,13 +418,14 @@ def main():
     if len(V):
         V.to_csv(os.path.join(a.out, 'report_verdict.csv'), index=False)
         pc.show(V, digits=2)
-        seen = [lab for _o, _n, lab in a.pair if lab != a.new_model]
+        seen = [lab for _o, _n, lab in a.pair if lab not in new_models]
         for name, sub in (('held-out models (leave one out)', V[V.model.isin(seen)]),
-                          ('unseen model', V[V.model == a.new_model])):
+                          ('unseen models', V[V.model.isin(new_models)])):
             if len(sub):
                 print(f"{name}: {'HOLDS' if sub.ok.all() else 'DOES NOT HOLD'} "
                       f'(same steps, limit +-{TOL_PCT:.0f}%; worst '
-                      f'{sub.err_same_steps_pct.abs().max():.1f}%)')
+                      f'{sub.err_same_steps_pct.abs().max():.1f}%; '
+                      f'{int(sub.ok.sum())} of {len(sub)} phase checks pass)')
         missing = {lab for _o, _n, lab in a.pair} - set(V.model)
         if missing:
             problems.append(f'no verdict for {sorted(missing)}')

@@ -22,7 +22,7 @@ GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after i
 | `measure.SBATCH`, `simulate.SBATCH` | the two halves of a run |
 | `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps. `qwen3_run.py` also runs Qwen3-32B, OLMo-2 and Phi-4: `$MODEL_ID` picks the checkpoint |
 | `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export, the card energy model) |
-| `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy`, then `run.sh energy-cold` |
+| `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy`, then `energy-cold`, `energy-refit`, and `heldout` for models nothing was fitted on |
 
 ## Steps
 
@@ -138,6 +138,13 @@ The template counts come from transformers 4.57.6's source and have not been che
   - every LLM run and the newest Qwen3-8B run simulated again (`..._energy_energycold_loo_<m>/`, `..._energy_energycold_card/`);
   - the report, comparing against the first card model's traces.
 - energy-cold moved prefill only 2–4 points (spiky steps with prefill still −5..−10%). The reason is the fit, not the data. One line per op, fitted on relative error, follows the many small kernels that stay in L2 (~25 mJ/GB), and it priced the bench's own largest points 35–67% low. Prefill's softmax and elementwise kernels are large. `energy_fit.py` now prices these two classes from the bench's own points by size (`--small-form curve`, the default): log-log interpolation in GB, written as `<model file>_curve.csv` next to each model file, which `ps_common.EnergyModel` reads. `small_kernels_curve_vs_line.csv` compares the two, energy-weighted. `bash hpc/run.sh energy-refit` (CPU only, no bench) refits the newest `runs/energy-cold_*/bench`, re-simulates everything (`..._energy_energycurve_loo_<m>/`) and reports against the energy-cold traces. `SMALL_FORM=line` gives the old line; `BASE_BENCH`, `FIT_PREFIX` and `OLD_PREFIX` override the defaults.
+- energy-refit (8 Dec 2026) passed 11 of 12 phase checks, and every whole trace was within 5%. To test how it generalises, `bash hpc/run.sh heldout` runs models nothing was fitted on, priced by the frozen card model. The list is `HELDOUT_MODELS`, comma-separated. The default is five ungated dense LLMs over 10B: 01-ai/Yi-1.5-34B, allenai/OLMo-2-0325-32B, deepseek-ai/deepseek-coder-33b-base, tiiuae/Falcon3-10B-Base and upstage/SOLAR-10.7B-v1.0, about 240 GB of weights. Each model gets its own folder, `runs/heldout-<model>_<time>/`, and its own chain:
+  - `fetch` (CPU) downloads the weights. Its offline check stops the chain if `dynshape/llama.py` has no template for the model.
+  - `measure` (A100, limit `MEAS_TIME`, default 60 min) is the same as every other LLM run.
+  - `simulate` (CPU, limit `SIM_TIME`, default 6 h) uses the card time factors (`CAL_DIR/card_factors.csv`) and the frozen energies (`ENERGY_CARD`, default the newest `runs/energy-refit_*/fit/energycurve_card.csv` with its curves). It writes `compare_out_factors_card_factors_energy_energycurve_card/`, with the plots and the zip.
+  - A second `simulate` uses the same time factors with EnergAIzer's energies, for comparison (`compare_out_factors_card_factors/`). `OLD_SIM=0` skips it.
+  - One report, `runs/heldout_<time>/report/` (`energy_report.py --models-only`), runs after all of them. It gives each model's kernel check (real ops against the template, relabels merged; any difference is listed as a PROBLEM), the pass check, the traces by condition and phase, and the ±5% verdict.
+  - Yi-1.5-34B and deepseek-coder-33b leave only ~10–13 GB of GPU memory after loading, which is still enough KV cache for these conditions. Four of the five use the `llama` layout, which no earlier run has checked on the GPU, so read the kernel check first.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab

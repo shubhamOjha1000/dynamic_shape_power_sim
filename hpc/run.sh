@@ -27,6 +27,10 @@
 #                                      heat are reused (BASE_BENCH), then fit, re-simulate, report
 #   bash hpc/run.sh energy-refit       CPU only: refit the newest energy-cold bench with softmax and
 #                                      elementwise priced by size (curves), re-simulate, report
+#   bash hpc/run.sh heldout            models nothing was fitted on (HELDOUT_MODELS, a comma list;
+#                                      default five ungated LLMs over 10 B), each: fetch, A100
+#                                      measure, simulate with the frozen card model (and with
+#                                      EnergAIzer's energies; OLD_SIM=0 skips it); then one report
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -39,8 +43,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold|energy-refit) ;; *)
-  sed -n '2,35p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold|energy-refit|heldout) ;; *)
+  sed -n '2,39p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -205,6 +209,7 @@ simulate)
     gpt2_*)                                        MODEL=gpt2; sim_t=02:00:00 ;;
     qwen3-32b_*)                                   MODEL=qwen3; sim_t=06:00:00 ;;
     qwen3_*|qwen3-8b_*|olmo2-7b_*|olmo2-13b_*|phi4_*)  MODEL=qwen3 ;;
+    heldout-*)                                     MODEL=qwen3; sim_t=06:00:00 ;;
     *) MODEL="${MODEL:?set MODEL=gpt2 or MODEL=qwen3 for this folder}"; name="$MODEL" ;;
   esac
   sim_t="${SIM_TIME:-$sim_t}"
@@ -455,6 +460,78 @@ energy-refit)
   echo "  fit      $fit (CPU, SMALL_FORM=$SMALL_FORM)  $RUN_DIR/ps-energy-refit-fit-$fit.out     ends ENERGY FIT DONE"
   echo "  simulate ${sids[*]} (CPU; logs ps-<model>-refit-simulate-<id>.out in each run folder)"
   echo "  report   $rid (CPU, after all)      $RUN_DIR/ps-energy-refit-report-$rid.out  ends ENERGY REPORT DONE"
+  ;;
+
+heldout)
+  # Generalisation test: models nothing was fitted on, priced by the frozen card model. Each model
+  # gets its own folder runs/heldout-<model>_<time>/ and its own chain:
+  #   fetch     weights into HF_HOME, then the offline check that llama.py has its template (CPU)
+  #   measure   on an A100, as every other LLM run (kernel check, pass loops, the three conditions)
+  #   simulate  time factors CAL_DIR/card_factors.csv (all five LLMs) + energies ENERGY_CARD
+  #             (default: the newest energy-refit_*/fit/energycurve_card.csv, with its curves)
+  #   simulate  the same time factors with EnergAIzer's energies, for comparison (OLD_SIM=0: none)
+  # then one report over all of them (runs/heldout_<time>/report): kernel check, sim vs real per
+  # condition and phase, and the +-5% verdict. The CPU time per step is still fitted from each
+  # run's own real data, as for every LLM run.
+  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS FIT_PREFIX
+  HELDOUT_MODELS="${HELDOUT_MODELS:-01-ai/Yi-1.5-34B,allenai/OLMo-2-0325-32B,deepseek-ai/deepseek-coder-33b-base,tiiuae/Falcon3-10B-Base,upstage/SOLAR-10.7B-v1.0}"
+  pick_cal_dir
+  if [ -z "${ENERGY_CARD:-}" ]; then
+    for f in "$RUNS_DIR"/energy-refit_*/fit/energycurve_card.csv; do
+      if [ -f "$f" ]; then ENERGY_CARD="$f"; fi
+    done
+  fi
+  if [ -z "${ENERGY_CARD:-}" ] || [ ! -f "$ENERGY_CARD" ]; then
+    echo "no frozen card model (runs/energy-refit_*/fit/energycurve_card.csv): run energy-refit, or set ENERGY_CARD"
+    exit 1
+  fi
+  ENERGY_CARD="$(cd "$(dirname "$ENERGY_CARD")" && pwd)/$(basename "$ENERGY_CARD")"
+  ename="$(basename "$ENERGY_CARD" .csv)"
+  if [ ! -f "${ENERGY_CARD%.csv}_curve.csv" ]; then
+    echo "note: no ${ENERGY_CARD%.csv}_curve.csv: softmax and elementwise are priced by lines"
+  fi
+  cf="$CAL_DIR/card_factors.csv"
+  REPORT_RUN="$RUNS_DIR/heldout_$stamp"; mkdir -p "$REPORT_RUN"
+  sim_t="${SIM_TIME:-06:00:00}"
+  all=(); pairs=(); labels=()
+  echo "held-out test: frozen card model $ENERGY_CARD, time factors $cf"
+  IFS=',' read -ra ids <<< "$HELDOUT_MODELS"
+  for id in "${ids[@]}"; do
+    id="$(echo "$id" | tr -d '[:space:]')"
+    if [ -z "$id" ]; then continue; fi
+    slug="$(basename "$id" | tr '[:upper:]' '[:lower:]')"
+    d="$RUNS_DIR/heldout-${slug}_$stamp"; mkdir -p "$d"
+    fid=$(jobid "$(FETCH_MODELS="$id" sbatch --parsable --job-name="ps-$slug-fetch" \
+           --time="${FETCH_TIME:-04:00:00}" --output="$d/%x-%j.out" --export="$common" \
+           "$HERE/fetch.SBATCH")")
+    # shellcheck disable=SC2086
+    mid=$(jobid "$(sbatch --parsable --job-name="ps-$slug-measure" --time="${MEAS_TIME:-01:00:00}" \
+           --gres="$GPU_GRES" $EXTRA_SBATCH_ARGS --dependency="afterok:$fid" --kill-on-invalid-dep=yes \
+           --output="$d/%x-%j.out" --export="$common,MODEL=qwen3,MODEL_ID=$id,RUN_DIR=$d" \
+           "$HERE/measure.SBATCH")")
+    # One model's simulate jobs run one after the other: each writes the model's templates/ files.
+    nid="$(sim "ps-$slug-heldout-simulate" "$d" "$sim_t" "afterok:$mid" "$cf" "$ENERGY_CARD")"
+    all+=("$fid" "$mid" "$nid"); oid=""
+    if [ "${OLD_SIM:-1}" = 1 ]; then
+      oid="$(sim "ps-$slug-energaizer-simulate" "$d" "$sim_t" "afterok:$mid,afterany:$nid" "$cf")"
+      all+=("$oid")
+    fi
+    pairs+=(--pair "$d/compare_out_factors_card_factors" \
+                   "$d/compare_out_factors_card_factors_energy_$ename" "$slug")
+    labels+=("$slug")
+    echo "  $id: fetch $fid (CPU), measure $mid (A100), simulate $nid${oid:+, EnergAIzer simulate $oid} (CPU)"
+    echo "      folder $d"
+  done
+  if [ "${#labels[@]}" -eq 0 ]; then echo "HELDOUT_MODELS has no model ids"; exit 1; fi
+  deps="$(IFS=:; echo "${all[*]}")"
+  rid=$(jobid "$(sbatch --parsable --job-name=ps-heldout-report --dependency="afterany:$deps" \
+         --output="$REPORT_RUN/%x-%j.out" --export="$common,REPORT_DIR=$REPORT_RUN/report" \
+         "$HERE/energy_report.SBATCH" --models-only "${pairs[@]}" \
+         --new-model "$(IFS=,; echo "${labels[*]}")" \
+         --old-label "EnergAIzer energies with the GEMM patch, same time factors")")
+  echo "  report   $rid (CPU, after all)  $REPORT_RUN/ps-heldout-report-$rid.out  ends ENERGY REPORT DONE"
+  echo "  logs in each folder: ps-<model>-fetch (ends FETCH DONE), -measure (MEASURE DONE),"
+  echo "  -heldout-simulate and -energaizer-simulate; plots and the zip in each folder's compare_out_*"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"
