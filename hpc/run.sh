@@ -25,6 +25,8 @@
 #   bash hpc/run.sh energy-cold        the same test again with softmax and elementwise measured
 #                                      cold (~15 min A100); the newest energy bench's GEMMs, gap and
 #                                      heat are reused (BASE_BENCH), then fit, re-simulate, report
+#   bash hpc/run.sh energy-refit       CPU only: refit the newest energy-cold bench with softmax and
+#                                      elementwise priced by size (curves), re-simulate, report
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -37,8 +39,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold) ;; *)
-  sed -n '2,33p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold|energy-refit) ;; *)
+  sed -n '2,35p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -103,6 +105,49 @@ sim() {   # sim NAME RUN_DIR TIME DEPENDENCY FACTORS [ENERGY_CSV] -> the job id
   if [ -n "$4" ]; then extra=(--dependency="$4" --kill-on-invalid-dep=yes); fi
   jobid "$(sbatch --parsable --job-name="$1" --time="$3" ${extra[@]+"${extra[@]}"} \
            --output="$2/%x-%j.out" --export="$exp" "$HERE/simulate.SBATCH")"
+}
+# fit_sim_report TAG SIMTAG BENCH_DIR PREFIX OLD_PREFIX OLD_LABEL [BENCH_JOB]
+#   The energy fit of BENCH_DIR into $RUN_DIR/fit (files PREFIX_*), one simulate job per LLM run
+#   and the newest Qwen3-8B run, and the report in $RUN_DIR/report against OLD_PREFIX's traces.
+#   Uses RUN_DIR, CAL_DIR, run_dirs, names, NEW_DIR; sets fit, sids, rid.
+fit_sim_report() {
+  local tag="$1" simtag="$2" bdir="$3" p="$4" oldp="$5" label="$6" bjob="${7:-}"
+  local fdir="$RUN_DIR/fit" k d n t base old base8 old8 x deps
+  local dep=() pairs=()
+  if [ -n "$bjob" ]; then dep=(--dependency="afterok:$bjob" --kill-on-invalid-dep=yes); fi
+  fit=$(jobid "$(sbatch --parsable --job-name="ps-$tag-fit" ${dep[@]+"${dep[@]}"} \
+         --output="$RUN_DIR/%x-%j.out" \
+         --export="$common,BENCH_DIR=$bdir,FIT_DIR=$fdir,CAL_DIR=$CAL_DIR,FIT_PREFIX=$p" \
+         "$HERE/energy_fit.SBATCH" "${run_dirs[@]}")")
+  sids=()
+  for k in "${!run_dirs[@]}"; do
+    d="${run_dirs[$k]}"; n="${names[$k]}"; t=04:00:00
+    if [ "$n" = qwen3-32b ]; then t=06:00:00; fi
+    base="$d/compare_out_factors_loo_factors_$n"; old="${base}_energy_${oldp}_loo_$n"
+    if [ ! -f "$old/summary.csv" ]; then
+      echo "$n: no $oldp traces in $old; compared with EnergAIzer's instead"; old="$base"
+    fi
+    sids+=("$(sim "ps-$n-$simtag-simulate" "$d" "$t" "afterok:$fit" \
+              "$CAL_DIR/loo_factors_$n.csv" "$fdir/${p}_loo_$n.csv")")
+    pairs+=(--pair "$old" "${base}_energy_${p}_loo_$n" "$n")
+  done
+  if [ -n "$NEW_DIR" ]; then
+    base8="$NEW_DIR/compare_out_factors_card_factors"; old8="${base8}_energy_${oldp}_card"
+    if [ ! -f "$old8/summary.csv" ]; then
+      echo "qwen3-8b: no $oldp traces in $old8; compared with EnergAIzer's instead"; old8="$base8"
+    fi
+    sids+=("$(sim "ps-qwen3-8b-$simtag-simulate" "$NEW_DIR" 04:00:00 "afterok:$fit" \
+              "$CAL_DIR/card_factors.csv" "$fdir/${p}_card.csv")")
+    pairs+=(--pair "$old8" "${base8}_energy_${p}_card" qwen3-8b)
+  else
+    echo "no finished Qwen3-8B run (runs/qwen3-8b_*): the unseen-model check is left out"
+  fi
+  deps="${bjob:+$bjob:}$fit"
+  for x in "${sids[@]}"; do deps="$deps:$x"; done
+  rid=$(jobid "$(sbatch --parsable --job-name="ps-$tag-report" --dependency="afterany:$deps" \
+         --output="$RUN_DIR/%x-%j.out" \
+         --export="$common,BENCH_DIR=$bdir,FIT_DIR=$fdir,REPORT_DIR=$RUN_DIR/report,FIT_PREFIX=$p" \
+         "$HERE/energy_report.SBATCH" "${pairs[@]}" --new-model qwen3-8b --old-label "$label")")
 }
 
 case "$what" in
@@ -367,44 +412,8 @@ energy-cold)
          sbatch --parsable --job-name=ps-energy-cold-bench --gres="$GPU_GRES" $EXTRA_SBATCH_ARGS \
          --time="${BENCH_TIME:-01:00:00}" --output="$RUN_DIR/%x-%j.out" \
          --export="$common,BENCH_DIR=$BENCH_DIR" "$HERE/energy_bench.SBATCH")")
-  fit=$(jobid "$(sbatch --parsable --job-name=ps-energy-cold-fit \
-         --dependency="afterok:$bid" --kill-on-invalid-dep=yes --output="$RUN_DIR/%x-%j.out" \
-         --export="$common,BENCH_DIR=$BENCH_DIR,FIT_DIR=$FIT_DIR,CAL_DIR=$CAL_DIR,FIT_PREFIX=$P" \
-         "$HERE/energy_fit.SBATCH" "${run_dirs[@]}")")
-
-  # One simulate job per run folder; old = the first card model's traces where they exist.
-  sids=(); pairs=()
-  for k in "${!run_dirs[@]}"; do
-    d="${run_dirs[$k]}"; n="${names[$k]}"; t=04:00:00
-    if [ "$n" = qwen3-32b ]; then t=06:00:00; fi
-    base="$d/compare_out_factors_loo_factors_$n"; old="${base}_energy_energy_loo_$n"
-    if [ ! -f "$old/summary.csv" ]; then
-      echo "$n: no first card-model traces in $old; compared with EnergAIzer's instead"; old="$base"
-    fi
-    sids+=("$(sim "ps-$n-cold-simulate" "$d" "$t" "afterok:$fit" "$CAL_DIR/loo_factors_$n.csv" \
-              "$FIT_DIR/${P}_loo_$n.csv")")
-    pairs+=(--pair "$old" "${base}_energy_${P}_loo_$n" "$n")
-  done
-  if [ -n "$NEW_DIR" ]; then
-    base8="$NEW_DIR/compare_out_factors_card_factors"; old8="${base8}_energy_energy_card"
-    if [ ! -f "$old8/summary.csv" ]; then
-      echo "qwen3-8b: no first card-model traces in $old8; compared with EnergAIzer's instead"
-      old8="$base8"
-    fi
-    sids+=("$(sim ps-qwen3-8b-cold-simulate "$NEW_DIR" 04:00:00 "afterok:$fit" \
-              "$CAL_DIR/card_factors.csv" "$FIT_DIR/${P}_card.csv")")
-    pairs+=(--pair "$old8" "${base8}_energy_${P}_card" qwen3-8b)
-  else
-    echo "no finished Qwen3-8B run (runs/qwen3-8b_*): the unseen-model check is left out"
-  fi
-
-  deps="$bid:$fit"
-  for x in "${sids[@]}"; do deps="$deps:$x"; done
-  rid=$(jobid "$(sbatch --parsable --job-name=ps-energy-cold-report \
-         --dependency="afterany:$deps" --output="$RUN_DIR/%x-%j.out" \
-         --export="$common,BENCH_DIR=$BENCH_DIR,FIT_DIR=$FIT_DIR,REPORT_DIR=$REPORT_DIR,FIT_PREFIX=$P" \
-         "$HERE/energy_report.SBATCH" "${pairs[@]}" --new-model qwen3-8b \
-         --old-label "first card model, softmax and elementwise measured warm")")
+  fit_sim_report energy-cold cold "$BENCH_DIR" "$P" energy \
+    "first card model, softmax and elementwise measured warm" "$bid"
 
   echo "energy-cold test: $RUN_DIR   (base bench: $BASE_BENCH; calibration: $CAL_DIR)"
   echo "  LLM runs : ${run_dirs[*]} ${NEW_DIR}"
@@ -412,6 +421,40 @@ energy-cold)
   echo "  fit      $fit (CPU)                 $RUN_DIR/ps-energy-cold-fit-$fit.out      ends ENERGY FIT DONE"
   echo "  simulate ${sids[*]} (CPU; logs ps-<model>-cold-simulate-<id>.out in each run folder)"
   echo "  report   $rid (CPU, after all)      $RUN_DIR/ps-energy-cold-report-$rid.out   ends ENERGY REPORT DONE"
+  ;;
+
+energy-refit)
+  # CPU only, no bench: refit a finished bench and redo every simulation and the report.
+  # Default: the newest energy-cold_*/bench (BASE_BENCH), softmax and elementwise priced by the
+  # bench's own points by size (energy_fit.py --small-form curve; SMALL_FORM=line for the old
+  # line), files named FIT_PREFIX (default energycurve), compared with OLD_PREFIX's traces
+  # (default energycold).
+  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS
+  P="${FIT_PREFIX:-energycurve}"; OLD_P="${OLD_PREFIX:-energycold}"
+  pick_cal_dir
+  if [ -z "${BASE_BENCH:-}" ]; then
+    for d in "$RUNS_DIR"/energy-cold_*/bench; do
+      if [ -f "$d/points.csv" ]; then BASE_BENCH="$d"; fi
+    done
+  fi
+  if [ -z "${BASE_BENCH:-}" ] || [ ! -f "$BASE_BENCH/points.csv" ]; then
+    echo "no finished bench (runs/energy-cold_*/bench/points.csv): set BASE_BENCH"
+    exit 1
+  fi
+  BASE_BENCH="$(cd "$BASE_BENCH" && pwd)"
+  collect_llm_runs
+  NEW_DIR="$(newest_run qwen3-8b)"
+  RUN_DIR="$RUNS_DIR/energy-refit_$stamp"; mkdir -p "$RUN_DIR"
+  export SMALL_FORM="${SMALL_FORM:-curve}"       # through ALL to the fit job
+
+  fit_sim_report energy-refit refit "$BASE_BENCH" "$P" "$OLD_P" \
+    "$OLD_P: softmax and elementwise priced by one line per op"
+
+  echo "energy-refit: $RUN_DIR   (bench: $BASE_BENCH; files: ${P}_*; vs ${OLD_P}; calibration: $CAL_DIR)"
+  echo "  LLM runs : ${run_dirs[*]} ${NEW_DIR}"
+  echo "  fit      $fit (CPU, SMALL_FORM=$SMALL_FORM)  $RUN_DIR/ps-energy-refit-fit-$fit.out     ends ENERGY FIT DONE"
+  echo "  simulate ${sids[*]} (CPU; logs ps-<model>-refit-simulate-<id>.out in each run folder)"
+  echo "  report   $rid (CPU, after all)      $RUN_DIR/ps-energy-refit-report-$rid.out  ends ENERGY REPORT DONE"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"

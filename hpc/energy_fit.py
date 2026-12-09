@@ -31,6 +31,12 @@ SPLIT  each held-out pass of the LLM runs (prefill 128 and 1000, decode at 128 a
 
 Writes into --out: energy_card.csv (the model, written before the split), energy_loo_<model>.csv,
 fit_points.csv, holdout_mm.csv, gap_fit.csv, split.csv. The log ends with ENERGY FIT DONE.
+SMALL KERNELS (--small-form curve, the default since 2026-12-08): softmax and elementwise are
+priced from the bench's own points by size (P_card_curve.csv next to each model file; see
+ps_common.EnergyModel), not by their line. A line per op on relative error follows the small
+L2-resident points and under-priced the bench's own largest points by 35-67%: cold inputs
+(run.sh energy-cold) moved prefill only 2-4 points. small_kernels_curve_vs_line.csv compares
+the two, energy-weighted (sum |error| / sum energy), since the large kernels carry the energy.
 --prefix P (or FIT_PREFIX) renames the first two P_card.csv and P_loo_<model>.csv: the simulator
 names its results folder after the file (..._energy_P_loo_<model>), so a second fit does not
 overwrite the first one's traces (run.sh energy-cold uses energycold).
@@ -136,6 +142,44 @@ def rms(e):
     e = np.asarray(e, float)
     e = e[np.isfinite(e)]
     return float(np.sqrt(np.mean(e ** 2))) if len(e) else np.nan
+
+
+CURVE_CLASSES = ('softmax', 'elementwise')
+
+
+def curve_sets(M):
+    """{key: points} priced by curve: each elementwise op, the pooled elementwise class (the
+    median over ops at each size: ops the bench did not measure), and softmax."""
+    out = {}
+    E = M[M.cls == 'elementwise']
+    for ekey, D in E.groupby('ekey'):
+        out[ekey] = D[['gb', 'dyn_mj']]
+    if len(E) and 'dim' in E.columns:
+        out['elementwise'] = E.groupby('dim')[['gb', 'dyn_mj']].median().reset_index(drop=True)
+    S = M[M.cls == 'softmax']
+    if len(S):
+        out['softmax'] = S[['gb', 'dyn_mj']]
+    return {k: v[(v.gb > 0) & (v.dyn_mj > 0)] for k, v in out.items() if len(v)}
+
+
+def curve_heldout(P):
+    """Each point predicted by the curve through the others (the ends extrapolated)."""
+    gb, y = P.gb.to_numpy(float), P.dyn_mj.to_numpy(float)
+    pred = np.full(len(y), np.nan)
+    for i in range(len(y)):
+        keep = np.arange(len(y)) != i
+        if keep.sum() >= 2:
+            c = pc.EnergyModel.make_curve(gb[keep], y[keep])
+            if len(c[0]) >= 1:
+                pred[i] = pc.EnergyModel.curve_mj(c, gb[i])
+    return pred
+
+
+def energy_weighted_pct(pred, y):
+    """sum |pred - y| / sum y, in %: the error where the energy is."""
+    pred, y = np.asarray(pred, float), np.asarray(y, float)
+    ok = np.isfinite(pred) & np.isfinite(y)
+    return float(100 * np.abs(pred[ok] - y[ok]).sum() / y[ok].sum()) if ok.any() else np.nan
 
 
 def leave_one_out(df, form, roof, groups=None):
@@ -297,6 +341,10 @@ def main():
     p.add_argument('--runs-dir', default=os.environ.get('RUNS_DIR', ''))
     p.add_argument('--prefix', default=os.environ.get('FIT_PREFIX') or 'energy',
                    help='file names <prefix>_card.csv and <prefix>_loo_<model>.csv')
+    p.add_argument('--small-form', choices=('curve', 'line'),
+                   default=os.environ.get('SMALL_FORM') or 'curve',
+                   help='softmax and elementwise: the bench\'s own points by size (curve, '
+                        'written as <file>_curve.csv) or one line per op (line)')
     a = p.parse_args()
     pc.enter_repo()
     t_start = time.time()
@@ -384,12 +432,54 @@ def main():
                          heldout_rms_pct=rms(M.loc[D.index, 'err_heldout_pct'])))
     if not rows:
         raise SystemExit('nothing could be fitted: read the bench log')
+
+    # ---- softmax and elementwise: a curve through the bench's own points, against the line
+    pc.banner('Softmax and elementwise: one line per op vs the bench\'s own points by size')
+    sets = curve_sets(M)
+    cmp_rows, curve_rows = [], []
+    for key, P in sets.items():
+        y = P.dyn_mj.to_numpy(float)
+        cpred = curve_heldout(P)
+        big = int(np.argmax(P.gb.to_numpy(float)))
+        r = dict(key=key, points=len(P),
+                 curve_heldout_rms_pct=rms(100 * (cpred / y - 1)),
+                 curve_energy_weighted_pct=energy_weighted_pct(cpred, y),
+                 curve_err_largest_pct=float(100 * (cpred[big] / y[big] - 1)),
+                 largest_mj_per_gb=float(y[big] / P.gb.iloc[big]))
+        c = card_coef.get(key)
+        if c is not None:                        # the line, in sample (as the simulator used it)
+            lpred = predict(c, P.gb, np.zeros(len(P)))
+            r.update(line_rms_pct=rms(100 * (lpred / y - 1)),
+                     line_energy_weighted_pct=energy_weighted_pct(lpred, y),
+                     line_err_largest_pct=float(100 * (lpred[big] / y[big] - 1)),
+                     line_mj_per_gb=c['mj_per_gb'])
+        cmp_rows.append(r)
+        curve_rows += [dict(key=key, gb=g, mj=v) for g, v in zip(P.gb, P.dyn_mj)]
+    CMP = pd.DataFrame(cmp_rows)
+    if len(CMP):
+        pc.show(CMP, 'held-out error of the curve (each point from the others) and the line\'s '
+                'error in sample, in %; energy_weighted = sum |error| / sum energy', digits=1)
+        CMP.to_csv(os.path.join(a.out, 'small_kernels_curve_vs_line.csv'), index=False)
+    use_curves = a.small_form == 'curve' and bool(curve_rows)
+    CURVE = pd.DataFrame(curve_rows)
+    print(f"softmax and elementwise priced by: {'the curves' if use_curves else 'one line per op'}"
+          f' (--small-form {a.small_form})')
+
     meta = dict(host_wait_w=host_wait_w, heat_w_per_c=heat, fit='card',
                 bench=os.path.abspath(a.bench_dir), card=card.get('card', ''),
                 gpu_uuid=card.get('uuid', ''), bench_host=card.get('host', ''))
     CARD = pd.DataFrame(rows).assign(**meta)
+    CARD['priced_by'] = [('curve' if use_curves and (k in sets or k.split(':')[0] in sets)
+                          else 'this row') for k in CARD.kernel_class]
     card_path = os.path.join(a.out, f'{a.prefix}_card.csv')
-    CARD.to_csv(card_path, index=False)                  # first: the simulate jobs need it
+
+    def write_model(df, path):
+        """The model's CSV, and its curves next to it (the simulator reads both)."""
+        if use_curves:
+            CURVE.to_csv(pc.EnergyModel.curve_path(path), index=False)
+        df.to_csv(path, index=False)
+
+    write_model(CARD, card_path)                         # first: the simulate jobs need it
     pc.show(CARD.drop(columns=['bench', 'card', 'gpu_uuid', 'bench_host']),
             os.path.basename(card_path), digits=4)
     for n in notes:
@@ -441,7 +531,7 @@ def main():
             L.loc[i, 'roof_gb_per_ms'], L.loc[i, 'roof_gflop_per_ms'] = roof
             L.loc[i, 'n_points'] = int((~has).sum())
             L['fit'] = f'all but {name}'
-            L.to_csv(os.path.join(a.out, f'{a.prefix}_loo_{name}.csv'), index=False)
+            write_model(L, os.path.join(a.out, f'{a.prefix}_loo_{name}.csv'))
     LOO = pd.DataFrame(loo_rows)
     pc.show(LOO, 'mm fitted without the model\'s shapes, predicting them (error %)', digits=2)
 
@@ -498,6 +588,12 @@ def main():
         if r['kernel_class'] in CLASS_ORDER:
             print(f"{r['kernel_class']:12s} {r['form']:5s} in sample {r['rel_rms_pct']:5.1f}% RMS, "
                   f"held out {r['heldout_rms_pct']:5.1f}% RMS ({r['n_points']} points)")
+    for r in (CMP[CMP.key.isin(CURVE_CLASSES)].itertuples() if len(CMP) else []):
+        print(f"{r.key:12s} curve held out {r.curve_heldout_rms_pct:5.1f}% RMS, energy-weighted "
+              f"{r.curve_energy_weighted_pct:5.1f}%, largest point {r.curve_err_largest_pct:+.1f}%; "
+              f"line in sample: energy-weighted {getattr(r, 'line_energy_weighted_pct', np.nan):5.1f}%, "
+              f"largest point {getattr(r, 'line_err_largest_pct', np.nan):+.1f}%")
+    print(f"softmax and elementwise priced by {'curves' if use_curves else 'lines'}")
     if len(HM):
         print(f'mm held-out token counts: {rms(HM.err_pct):.1f}% RMS, worst {HM.err_pct.abs().max():.1f}%')
     if len(LOO):

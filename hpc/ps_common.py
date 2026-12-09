@@ -894,16 +894,49 @@ class EnergyModel:
     predicts held-out prompt sizes better). One CSV row per key: mm, bmm, softmax,
     elementwise, and elementwise:<op> for ops measured on their own. A kernel whose key has no
     row keeps EnergAIzer's energy. The CSV also carries host_wait_w, the power above idle while
-    the GPU waits for the CPU (the bench's gap test)."""
+    the GPU waits for the CPU (the bench's gap test).
+
+    CURVES: a file next to the CSV, <stem>_curve.csv (key, gb, mj), prices its keys from the
+    bench's own points instead: log-log interpolation in GB; below the smallest point its
+    energy (a launch-bound kernel), above the largest its mJ per GB. A curve wins over a row of
+    the same key, and an op's own row or curve over its class's. Why: one straight line per op,
+    fitted on relative error, follows the many small kernels that stay in L2 (~25 mJ/GB) and
+    under-prices the large ones that stream from HBM (85-120 mJ/GB) by 35-67%, and prefill's
+    softmax and elementwise kernels are large."""
 
     COLUMNS = ('kernel_class', 'e0_mj', 'mj_per_gb', 'mj_per_gflop')
     OPTIONAL = ('mj_per_ms', 'roof_gb_per_ms', 'roof_gflop_per_ms')
 
-    def __init__(self, coef, host_wait_w=float('nan'), source='', rows=None):
+    def __init__(self, coef, host_wait_w=float('nan'), source='', rows=None, curves=None):
         self.coef = dict(coef)          # key -> (e0, a, b, p, roof GB/ms, roof GFLOP/ms)
+        self.curves = dict(curves or {})  # key -> (log GB, log mJ), sorted by GB
         self.host_wait_w = float(host_wait_w)
         self.source = source
         self.rows = rows if rows is not None else pd.DataFrame()
+
+    @staticmethod
+    def curve_path(path):
+        return os.path.splitext(path)[0] + '_curve.csv'
+
+    @staticmethod
+    def make_curve(gb, mj):
+        """(log GB, log mJ) through positive points, sorted; equal GB merged (mean of logs)."""
+        d = pd.DataFrame(dict(gb=np.asarray(gb, float), mj=np.asarray(mj, float)))
+        d = d[(d.gb > 0) & (d.mj > 0)]
+        g = np.log(d.mj).groupby(d.gb).mean().sort_index()
+        return np.log(g.index.to_numpy(float)), g.to_numpy(float)
+
+    @staticmethod
+    def curve_mj(curve, gb):
+        lg, lm = curve
+        if gb <= 0 or len(lg) == 0:
+            return float(np.exp(lm[0])) if len(lm) else 0.0
+        x = float(np.log(gb))
+        if x <= lg[0]:
+            return float(np.exp(lm[0]))
+        if x >= lg[-1]:
+            return float(np.exp(lm[-1] + x - lg[-1]))          # its last mJ per GB
+        return float(np.exp(np.interp(x, lg, lm)))
 
     @classmethod
     def from_csv(cls, path):
@@ -919,14 +952,28 @@ class EnergyModel:
         hw = float('nan')
         if 'host_wait_w' in df.columns and df.host_wait_w.notna().any():
             hw = float(df.host_wait_w.dropna().iloc[0])
-        return cls(coef, hw, os.path.basename(path), df)
+        curves = {}
+        cpath = cls.curve_path(path)
+        if os.path.isfile(cpath):
+            C = pd.read_csv(cpath)
+            for key, g in C.groupby('key'):
+                curves[str(key)] = cls.make_curve(g.gb, g.mj)
+            print(f'energy model {os.path.basename(path)}: curves for {sorted(curves)} '
+                  f'({os.path.basename(cpath)})')
+        return cls(coef, hw, os.path.basename(path), df, curves)
 
     def lookup(self, key):
         c = self.coef.get(key)
         return c if c is not None else self.coef.get(str(key).split(':')[0])
 
     def mj(self, key, gb, gflop):
-        """Energy above idle (mJ) for these features, None if the key has no row."""
+        """Energy above idle (mJ) for these features, None if the key has no row or curve."""
+        key, cls_key = str(key), str(key).split(':')[0]
+        for k in (key, cls_key):
+            if k in self.curves:
+                return self.curve_mj(self.curves[k], gb)
+            if k in self.coef:
+                break
         c = self.lookup(key)
         if c is None:
             return None

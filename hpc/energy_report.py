@@ -264,7 +264,14 @@ def main():
         if H is not None and len(H):
             pc.show(H.groupby('tokens').err_pct.agg(['median', 'min', 'max']).reset_index(),
                     'mm at held-out token counts: error %', digits=1)
-        loo = sorted(glob.glob(os.path.join(a.fit_dir, f'{a.prefix}_loo_*.csv')))
+        CV = read_csv(os.path.join(a.fit_dir, 'small_kernels_curve_vs_line.csv'))
+        if CV is not None and len(CV):
+            pc.show(CV, 'softmax and elementwise: curve (held out) vs line (in sample), %',
+                    digits=1)
+        if 'priced_by' in E.columns:
+            print('priced by:', E.groupby('priced_by').kernel_class.apply(list).to_dict())
+        loo = sorted(f for f in glob.glob(os.path.join(a.fit_dir, f'{a.prefix}_loo_*.csv'))
+                     if not f.endswith('_curve.csv'))
         if loo:
             L = pd.concat([pd.read_csv(f).assign(file=os.path.basename(f)) for f in loo])
             pc.show(L[L.kernel_class == 'mm'][['file', 'mj_per_gb', 'mj_per_gflop', 'mj_per_ms',

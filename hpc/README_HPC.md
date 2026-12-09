@@ -137,6 +137,7 @@ The template counts come from transformers 4.57.6's source and have not been che
   - the fit, written as `energycold_card.csv` and `energycold_loo_<model>.csv`, so the first fit's traces stay;
   - every LLM run and the newest Qwen3-8B run simulated again (`..._energy_energycold_loo_<m>/`, `..._energy_energycold_card/`);
   - the report, comparing against the first card model's traces.
+- energy-cold moved prefill only 2–4 points (spiky steps with prefill still −5..−10%). The reason is the fit, not the data. One line per op, fitted on relative error, follows the many small kernels that stay in L2 (~25 mJ/GB), and it priced the bench's own largest points 35–67% low. Prefill's softmax and elementwise kernels are large. `energy_fit.py` now prices these two classes from the bench's own points by size (`--small-form curve`, the default): log-log interpolation in GB, written as `<model file>_curve.csv` next to each model file, which `ps_common.EnergyModel` reads. `small_kernels_curve_vs_line.csv` compares the two, energy-weighted. `bash hpc/run.sh energy-refit` (CPU only, no bench) refits the newest `runs/energy-cold_*/bench`, re-simulates everything (`..._energy_energycurve_loo_<m>/`) and reports against the energy-cold traces. `SMALL_FORM=line` gives the old line; `BASE_BENCH`, `FIT_PREFIX` and `OLD_PREFIX` override the defaults.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab
