@@ -235,7 +235,7 @@ def measure(args):
     trace = os.path.join(tmp, 'model_trace.json')
     payload = dict(model='qwen3', settings=settings, card=nvml.card, uuid=nvml.uuid,
                    have_energy=nvml.have_energy, host=env['host'], job_id=env['slurm_job_id'],
-                   env=env, gpu_freq=os.environ.get('GPU_FREQ'), clock=clk, shape=SHAPE,
+                   env=env, gpu_freq=os.environ.get('GPU_FREQ'), card_profile=os.environ.get('CARD'), clock=clk, shape=SHAPE,
                    kv_tokens=KV_TOKENS, kv_blocks=KV_BLOCKS, mem_free_gb=free_b / 1e9,
                    mem_total_gb=total_b / 1e9, opcheck_raw=[], pass_raw=[], real_runs={})
 
@@ -482,6 +482,7 @@ def simulate(args):
         'measured_prices': ','.join(XS.priced) if XS is not None else '',
         'model': settings['MODEL_ID'], 'git_commit': m['env'].get('git_commit'),
         'target_mhz': settings['TARGET_MHZ'], 'gpu_freq': m.get('gpu_freq'), 'card': m['card'],
+        'card_profile': m.get('card_profile') or 'a100',
         'gpu_uuid': m['uuid'], 'host': m['host'], 'measure_job': m['job_id'],
         'simulate_job': env['slurm_job_id'], 'torch': m['env'].get('torch'),
         'transformers': m['env'].get('transformers'), 'kv_blocks': m['kv_blocks'],

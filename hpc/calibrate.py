@@ -74,6 +74,10 @@ GROUPS = [(k, c) for k in KINDS for c in CLASSES]
 SHORT = dict(mm='mm', bmm='bmm', softmax='softmax', elementwise='elem')
 TOL_PCT = 10.0      # "holds" = every pass within this
 PULL = 0.01         # each scale's pull towards 1: a scale off by 1 costs as much as 1% of a pass
+# Towards what: 'one' (the A100) or 'median' (run.sh newcard): on another card EnergAIzer's A100
+# times are far from the truth (scales ~0.3-0.5), so each scale is pulled towards the median
+# real/EnergAIzer ratio of its own (pass kind, class) rows in the fit's data instead of towards 1.
+PULL_TO = os.environ.get('CAL_PULL_TO', 'one')
 PCIE_GBPS = 1555.0  # memory bandwidth of the A100-PCIe-40GB that EnergAIzer's tables come from
 BROKEN_W = 20.0     # a decode GEMM priced below this many W above idle is a broken table row;
                     # the healthy ones draw ~55-160 W above idle in EnergAIzer's tables
@@ -160,7 +164,7 @@ def per_run(run_dir, gee, lut_idle_w):
         return s.assign(cls=s.op.astype(str).map(pc._label_class), ms=s.ms.fillna(0.0),
                         dyn_mj=s.dyn_mj.fillna(0.0))
 
-    base = dict(model=shape.name, weights_gb=weights_gb(shape))
+    base = dict(model=shape.name, weights_gb=weights_gb(shape), card=str(m.get('card') or ''))
     passes = []
     for c in m['opcheck_raw']:                     # fit: the kernel check, per op
         real = c['ops'].groupby(canon)['real_gpu_ms'].sum()
@@ -221,6 +225,23 @@ def nnls(A, b):
     return x
 
 
+def pull_targets(rows, overhead_ms, groups):
+    """What each scale is pulled towards (PULL_TO): 1, or the median over the group's rows of
+    real ms / EnergAIzer ms above the overhead, from the rows of this fit only."""
+    out = {}
+    for g in groups:
+        ratios = []
+        if PULL_TO == 'median':
+            for r in rows:
+                if (r['kind'], r['cls']) != g:
+                    continue
+                s = float(np.maximum(r['ms'] - overhead_ms, 0.0).sum())
+                if s > 0:
+                    ratios.append(r['real_ms'] / s)
+        out[g] = float(np.median(ratios)) if ratios else 1.0
+    return out
+
+
 def fit_fixed_cost(rows, name, overhead_ms, gemm_mj_per_gb):
     """KernelTimeSwap with EnergAIzer's overhead, and the floor and a scale per (pass kind,
     kernel class) fitted to kernel-check rows (see the module docstring)."""
@@ -230,11 +251,13 @@ def fit_fixed_cost(rows, name, overhead_ms, gemm_mj_per_gb):
     col = {g: j + 1 for j, g in enumerate(groups)}
     n_rows = len(rows)
     w = np.array([1.0 / r['pass_ms'] for r in rows])
-    b = np.r_[np.array([r['real_ms'] for r in rows]) * w, np.full(len(groups), PULL)]
+    target = pull_targets(rows, overhead_ms, groups)
+    b = np.r_[np.array([r['real_ms'] for r in rows]) * w,
+              np.array([PULL * target[g] for g in groups])]
     A = np.zeros((n_rows + len(groups), len(groups) + 1))
     A[:n_rows, 0] = np.array([len(r['ms']) for r in rows]) * w            # floor, per kernel
     for j, g in enumerate(groups):
-        A[n_rows + j, col[g]] = PULL                                      # scale -> 1
+        A[n_rows + j, col[g]] = PULL                                      # scale -> target
     gcol = np.array([col[(r['kind'], r['cls'])] for r in rows])
     A[np.arange(n_rows), gcol] = np.array(
         [np.maximum(r['ms'] - overhead_ms, 0.0).sum() for r in rows]) * w
@@ -329,6 +352,10 @@ def main():
         passes += ps
         gemm_rows += gm
         print(f'  {shape.name}: {len(ps)} passes')
+    card_name = pc.same_card({q['model']: q['card'] for q in passes}, 'calibrate')
+    print(f"card: {card_name or 'not recorded'}; scales pulled towards "
+          f"{'the median real/EnergAIzer ratio' if PULL_TO == 'median' else '1'} "
+          f'(CAL_PULL_TO={PULL_TO})')
 
     # ---- EnergAIzer's own numbers: the overhead, and the broken GEMM rows
     pc.banner('From EnergAIzer\'s own prices: the overhead per kernel, and broken GEMM rows')

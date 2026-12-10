@@ -24,6 +24,7 @@ GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after i
 | `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export, the card energy model) |
 | `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy`, then `energy-cold`, `energy-refit`, and `heldout` for models nothing was fitted on |
 | `freq_rule.py`, `freq_report.py`, `freq.SBATCH` | the clock sweep, `run.sh freq`: each clock predicted from the others, and the report |
+| `card_report.py`, `card_report.SBATCH` | another card type, `CARD=h100 run.sh newcard`: the A100 against that card, every variant, per phase |
 
 ## Steps
 
@@ -164,6 +165,31 @@ The template counts come from transformers 4.57.6's source and have not been che
   - The clock check is off, because the report shows the real clocks. `FREQ_CLOCK_CHECK=1` stops a run whose clock under load is not the one asked for.
   - It is 119 jobs: 3 fetches, 7 benches, 24 measures, 7 calibrations, 7 fits, 69 simulations, the rule and the report. If Slurm refuses some for a submit limit, use fewer clocks (`FREQS=705,900,1110,1410`) or `RULE=0`.
   - `PRIVATE_TEMPLATES=1` (set by this mode) gives each process its own templates folder, because many jobs of one model run at once.
+- Everything above ran on one card type, the A100. `CARD` picks another one (`config.sh`):
+  - `h100`: `--constraint=h100` (h100_tandon, `gh*` nodes), `--gpu-freq=1185,memory=2619`, runs in `/scratch/$USER/powersim/runs_h100/`.
+  - `h200`: the fallback. It uses `--constraint=h200` and `1185,memory=3201`, and runs go in `runs_h200/`.
+  - 1185 MHz is 60% of these cards' 1980 MHz, as 900 is of the A100's 1410. A probe on 10 Dec 2026 showed the H100 lock holding under load. The H100 idles at about 68 W without a CUDA context (345 MHz) and about 75 W with one.
+  - Every mode takes `CARD`. Each card's runs stay in their own folder, so "the newest run" never mixes cards. `calibrate.py` and `energy_fit.py` stop if their runs, or their bench, come from more than one GPU type. `energy_report.py` reports a mix as a PROBLEM.
+  - Prefix any mode with `DRY_RUN=1` to print its sbatch lines without submitting anything.
+- `CARD=h100 bash hpc/run.sh newcard` repeats the A100 work on that card. It submits everything at once into `runs_h100/newcard_<time>/`:
+  - `smoke` (~5 min). Every other GPU job waits for it to pass.
+  - `fetch` and `measure` for the 5 fitting LLMs and the unseen models. `NEWCARD_UNSEEN` defaults to Qwen3-8B and the five held-out models. Each run goes to `runs/<model>/`.
+  - `calibrate` (CPU), on the 5 fitting runs. EnergAIzer's tables are the A100's at 900 MHz, far from this card. So `CAL_PULL_TO=median`, set by this mode, pulls each scale towards the median real/EnergAIzer ratio of its group instead of towards 1.
+  - `bench` (~75 min) on the card, plus `CARDS` (default 2) quick benches on other cards of that type, then `fit` (CPU). The fit writes `energy_card.csv` and `energy_loo_<model>.csv`.
+  - `simulate` (CPU) runs every model in up to four variants. Each variant gets its own `compare_out_*` folder, listed in `manifest.csv`:
+    - recal: this card's time factors and energy model, leave-one-out for the 5 fitting models.
+    - zeroshot: the A100's frozen factors and energy model, unchanged.
+    - energaizer: this card's time factors with EnergAIzer's energies.
+    - split: this card's time factors with the A100's energies. It runs only with `SPLIT_VARIANT=1`.
+  - The A100's frozen model is copied first into `a100/` with an `a100_` prefix, with its sources in `SOURCES.txt`. It comes from `A100_CAL_DIR` and `A100_ENERGY_CARD`, by default the newest `calibration_*` and `energy-refit_*/fit/energycurve_card.csv` under `A100_RUNS`.
+  - Two reports run after everything else:
+    - `report/` (`energy_report.py`) holds this card's ±5% verdict, energaizer against recal.
+    - `card_report/` (`card_report.py`) compares the A100's own result for each model with every variant on this card, per phase. It writes `card_compare.csv`, `card_summary.csv` and `card_compare.png`, and ends `CARD REPORT DONE`.
+  - The recommended order:
+    1. `CARD=h100 DRY_RUN=1 bash hpc/run.sh newcard`, and read the lines it prints.
+    2. A pilot: `CARD=h100 bash hpc/run.sh smoke`, then `CARD=h100 bash hpc/run.sh qwen3`.
+    3. The full `newcard` run: 62 jobs (1 smoke, 11 fetches, 11 measures, calibrate, bench, 2 cards, fit, 33 simulations, 2 reports), plus 11 more with `SPLIT_VARIANT=1`.
+  - Torch auto-cancels `gh*` jobs below 60% GPU use, which is stricter than the 50% on `ga*`.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab
@@ -183,7 +209,7 @@ The template counts come from transformers 4.57.6's source and have not been che
 | symptom | what to do |
 |---|---|
 | `STOP: the SM clock under load is ... not 900 MHz` | Check the `GpuFreq=` line near the top of the log. If it is missing, Slurm ignored `--gpu-freq`; ask NYU HPC. On a 40 GB card, use `GPU_FREQ=900,memory=1215`. |
-| job cancelled for low GPU use | This is Torch's automatic cancel of `ga*` nodes below 50%. `measure.pkl` is saved after every condition, so run `bash hpc/run.sh simulate <run_dir>` to compare the conditions that finished. Then run the rest one at a time, e.g. `CONDITIONS=spiky bash hpc/run.sh gpt2`. Never add dummy GPU load to stay above the threshold: it corrupts the power data. An exemption has been requested from hpc@nyu.edu. |
+| job cancelled for low GPU use | This is Torch's automatic cancel of `ga*` nodes below 50% (`gh*`, the H100s: below 60%). `measure.pkl` is saved after every condition, so run `bash hpc/run.sh simulate <run_dir>` to compare the conditions that finished. Then run the rest one at a time, e.g. `CONDITIONS=spiky bash hpc/run.sh gpt2`. Never add dummy GPU load to stay above the threshold: it corrupts the power data. An exemption has been requested from hpc@nyu.edu. |
 | `could not load gpt2 from the local cache` | Staging did not finish. Check that the stage log shows `HF_HOME /scratch/<you>/hf_cache`. |
 | stage: `still missing after pip` or a `--fakeroot` error | Some other job had `power.ext3` open. Wait until `squeue -u $USER` is empty, then rerun stage. |
 | simulate job stays `PENDING (DependencyNeverSatisfied)` | The measure job failed. Read its log. `--kill-on-invalid-dep` should cancel the simulate job on its own. |

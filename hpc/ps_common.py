@@ -249,6 +249,31 @@ def load_measurements(run_dir):
     return m
 
 
+def run_card(run_dir):
+    """The GPU a run was measured on, without loading measure.pkl: torch's device name in
+    env_measure.json ('' if the file is missing)."""
+    try:
+        with open(os.path.join(run_dir, 'env_measure.json')) as f:
+            return str(json.load(f).get('device') or '')
+    except Exception:
+        return ''
+
+
+def same_card(named, what):
+    """Stop when {label: GPU name} mixes GPU types: a fit or a check must come from one kind of
+    card (run.sh newcard keeps another card's runs in their own folder; this is the backstop).
+    Unknown names ('') are skipped. Returns the one card name, or ''."""
+    def norm(name):
+        return ' '.join(str(name).lower().replace('nvidia', '').split())
+    known = {k: v for k, v in named.items() if v}
+    kinds = sorted({norm(v) for v in known.values()})
+    if len(kinds) > 1:
+        lines = '\n'.join(f'  {k}: {v}' for k, v in known.items())
+        raise SystemExit(f'{what}: these come from different GPU types, and one fit or check must '
+                         f'use one card type:\n{lines}')
+    return next(iter(known.values()), '')
+
+
 # ============================================================================ NVML
 
 def _norm_uuid(u):

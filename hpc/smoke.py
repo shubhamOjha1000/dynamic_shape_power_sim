@@ -24,7 +24,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ps_common as pc                                     # noqa: E402
 
-TARGET_MHZ = 900
+TARGET_MHZ = int(os.environ.get('TARGET_MHZ') or 900)   # hpc/config.sh sets it per CARD
 RESULTS = []
 
 

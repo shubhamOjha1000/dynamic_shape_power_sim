@@ -354,6 +354,9 @@ def main():
     if os.path.isfile(cpath):
         with open(cpath) as f:
             card = json.load(f)
+    named = {os.path.basename(os.path.abspath(d)): pc.run_card(d) for d in a.run_dirs}
+    named['bench'] = str(card.get('card') or '')
+    pc.same_card(named, 'energy_fit (the bench and the runs of the split)')
 
     pc.banner('The bench\'s points')
     P, M = load_points(a.bench_dir)

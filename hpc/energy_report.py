@@ -327,7 +327,7 @@ def main():
             st = read_csv(os.path.join(d, 'settings.csv'))
             if st is not None:
                 s = st.iloc[0]
-                r = dict(model=label, host=s.get('host'), uuid=s.get('gpu_uuid'),
+                r = dict(model=label, card=s.get('card'), host=s.get('host'), uuid=s.get('gpu_uuid'),
                          idle_w=s.get('idle_w'), idle_mhz=s.get('idle_mhz', np.nan),
                          idle_w_after=s.get('idle_w_after', np.nan),
                          idle_temp_c=s.get('idle_temp_c', np.nan))
@@ -337,6 +337,10 @@ def main():
                 break
     if runs:
         pc.show(pd.DataFrame(runs), 'the cards the LLM runs were measured on', digits=2)
+        try:
+            pc.same_card({r['model']: str(r.get('card') or '') for r in runs}, 'the runs')
+        except SystemExit as exc:
+            problems.append(str(exc).replace('\n', ' '))
 
     # ---- 7-9. each model
     trace_rows, phase_rows, kernel_rows, verdict = [], [], [], []
