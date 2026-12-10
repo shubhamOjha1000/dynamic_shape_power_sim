@@ -62,7 +62,7 @@ import gemm_bench as gb                                    # noqa: E402
 import numpy as np                                         # noqa: E402
 import pandas as pd                                        # noqa: E402
 
-TARGET_MHZ = 900
+TARGET_MHZ = int(os.environ.get('TARGET_MHZ') or 900)   # run.sh freq: the sweep's clock
 CLASSES = ('mm', 'bmm', 'softmax', 'elementwise')
 COLD_BYTES = 512e6        # operand copies cycled in every class: >12x the 40 MB L2
 MAX_COPIES = 64
@@ -434,7 +434,7 @@ def main():
     nvml = pc.Nvml()
     clk = pc.idle_and_clock(nvml, TARGET_MHZ, require=not a.no_clock_check)
     card = dict(card=nvml.card, uuid=nvml.uuid, host=env['host'], job=env['slurm_job_id'],
-                mode='quick' if a.quick else 'full', idle_w=clk['idle_w'],
+                mode='quick' if a.quick else 'full', target_mhz=TARGET_MHZ, idle_w=clk['idle_w'],
                 idle_mhz=clk['idle_mhz'], idle_temp_c=clk['idle_temp_c'],
                 load_mhz=clk['load_mhz'], rounds=rounds, bench_s=a.bench_s, classes=classes,
                 base=os.path.abspath(a.base) if a.base else '')

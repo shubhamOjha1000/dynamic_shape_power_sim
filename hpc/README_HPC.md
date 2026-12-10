@@ -23,6 +23,7 @@ GPT-2 has run on Torch (7 Dec 2026). Qwen3-14B and the four models added after i
 | `gpt2_run.py`, `qwen3_run.py` | the notebooks' code, as `measure` and `simulate` steps. `qwen3_run.py` also runs Qwen3-32B, OLMo-2 and Phi-4: `$MODEL_ID` picks the checkpoint |
 | `ps_common.py` | code the two models share (NVML sampler, run loop, simulator comparison, plots, export, the card energy model) |
 | `energy_bench.py`, `energy_fit.py`, `energy_report.py` (+ `.SBATCH`), `fetch.SBATCH` | the card's own energy model: `run.sh energy`, then `energy-cold`, `energy-refit`, and `heldout` for models nothing was fitted on |
+| `freq_rule.py`, `freq_report.py`, `freq.SBATCH` | the clock sweep, `run.sh freq`: each clock predicted from the others, and the report |
 
 ## Steps
 
@@ -145,6 +146,24 @@ The template counts come from transformers 4.57.6's source and have not been che
   - A second `simulate` uses the same time factors with EnergAIzer's energies, for comparison (`compare_out_factors_card_factors/`). `OLD_SIM=0` skips it.
   - One report, `runs/heldout_<time>/report/` (`energy_report.py --models-only`), runs after all of them. It gives each model's kernel check (real ops against the template, relabels merged; any difference is listed as a PROBLEM), the pass check, the traces by condition and phase, and the ±5% verdict.
   - Yi-1.5-34B and deepseek-coder-33b leave only ~10–13 GB of GPU memory after loading, which is still enough KV cache for these conditions. Four of the five use the `llama` layout, which no earlier run has checked on the GPU, so read the kernel check first.
+- Everything above ran at 900 MHz, the clock of EnergAIzer's tables. `bash hpc/run.sh freq` tests other clocks. It submits everything at once into `runs/freq_<time>/`, and Slurm runs it in parallel as far as the dependencies allow. The clocks are `FREQS`, default 705, 900, 1005, 1110, 1215, 1320 and 1410 MHz (`srun --gpu-freq=<MHz>,memory=1593`). With `UNLOCKED=1` (the default) there is also one run with no lock, tagged `boost`: the card's own clocks under its power cap. The models are `FREQ_MODELS`, default Qwen/Qwen3-8B, microsoft/phi-4 and 01-ai/Yi-1.5-34B. For each clock:
+  - `bench` (A100, ~75 min): `energy_bench.py` at that clock. There is none for boost.
+  - `measure` (A100): each model at that clock, after its `fetch`. Runs go to `runs/<model>_<clock>/` inside the sweep folder.
+  - `calibrate` (CPU, after that clock's measures): the kernel-time correction from that clock's runs. EnergAIzer has tables only at 900 MHz, so the scales map its 900 MHz times to the real times at this clock. A failed measure is left out.
+  - `fit` (CPU, after the bench): `energy_fit.py` on that clock's bench, written as `freq_card.csv` and `freq_loo_<model>.csv`.
+  - `simulate` (CPU) runs every run three ways:
+    - frozen: the 900 MHz calibration (`CAL_DIR`) and card model (`ENERGY_CARD`) as they are;
+    - recal: that clock's own calibration and fit, with the model left out (boost uses the highest clock's);
+    - rule: the same numbers predicted from the other clocks only (`freq_rule.py`; `RULE=0` skips it). Each point's energy and time is interpolated linearly in MHz, refitted, and each kernel class's time scale is interpolated. `rule_points_check.csv` compares the interpolated points with each clock's own bench.
+  - `freq_report.py` (CPU) runs after all of them and writes into `report/`:
+    - the error by clock, model, variant and phase, and the traces by condition;
+    - the clock each run really ran at (from `measure.pkl`);
+    - the bench and the time scales against the clock, and real energy relative to 900 MHz;
+    - the figures `freq_errors.png`, `freq_energy.png` and `freq_bench.png`;
+    - a verdict per variant: how many (clock, model, phase) checks are within ±5%, with locked clocks and boost counted separately.
+  - The clock check is off, because the report shows the real clocks. `FREQ_CLOCK_CHECK=1` stops a run whose clock under load is not the one asked for.
+  - It is 119 jobs: 3 fetches, 7 benches, 24 measures, 7 calibrations, 7 fits, 69 simulations, the rule and the report. If Slurm refuses some for a submit limit, use fewer clocks (`FREQS=705,900,1110,1410`) or `RULE=0`.
+  - `PRIVATE_TEMPLATES=1` (set by this mode) gives each process its own templates folder, because many jobs of one model run at once.
 - Watch jobs with `squeue -u $USER`. Each run folder holds both logs, `env_*.json` (versions, node, git commit), `pip_freeze_*.txt` and `nvidia_smi_*.txt`.
 
 ## What differs from Colab

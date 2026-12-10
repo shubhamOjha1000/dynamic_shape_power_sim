@@ -31,6 +31,10 @@
 #                                      default five ungated LLMs over 10 B), each: fetch, A100
 #                                      measure, simulate with the frozen card model (and with
 #                                      EnergAIzer's energies; OLD_SIM=0 skips it); then one report
+#   bash hpc/run.sh freq               clock sweep, all at once: at each of FREQS (default 705-1410 MHz)
+#                                      and with no lock (UNLOCKED=1): A100 bench, FREQ_MODELS measured,
+#                                      calibrate, fit; every run simulated 3 ways (900 MHz numbers
+#                                      frozen / refitted at that clock / from the other clocks); report
 # Needs SBATCH_ACCOUNT exported (my_slurm_accounts lists yours). Optional knobs:
 #   CONDITIONS=light        only these conditions (comma list) in the measure job
 #   NO_CLOCK_CHECK=1        measure even if the clock under load is not 900 MHz
@@ -43,8 +47,8 @@ export REPO_DIR="$(cd "$HERE/.." && pwd)"
 source "$HERE/config.sh"
 
 what="${1:-}"
-case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold|energy-refit|heldout) ;; *)
-  sed -n '2,39p' "$0"; exit 1 ;;
+case "$what" in stage|smoke|gpt2|qwen3|qwen3-32b|olmo2-7b|olmo2-13b|phi4|qwen3-8b|fetch|simulate|calibrate|tiling|tiling-check|energy|energy-cold|energy-refit|heldout|freq) ;; *)
+  sed -n '2,43p' "$0"; exit 1 ;;
 esac
 case "$(hostname)" in ga*|gr*|gl*|gh*|cs*)
   echo "This looks like a compute node ($(hostname)). Submit from a torch-login prompt."; exit 1 ;;
@@ -209,7 +213,7 @@ simulate)
     gpt2_*)                                        MODEL=gpt2; sim_t=02:00:00 ;;
     qwen3-32b_*)                                   MODEL=qwen3; sim_t=06:00:00 ;;
     qwen3_*|qwen3-8b_*|olmo2-7b_*|olmo2-13b_*|phi4_*)  MODEL=qwen3 ;;
-    heldout-*)                                     MODEL=qwen3; sim_t=06:00:00 ;;
+    heldout-*|*_f[0-9]*|*_boost)                   MODEL=qwen3; sim_t=06:00:00 ;;
     *) MODEL="${MODEL:?set MODEL=gpt2 or MODEL=qwen3 for this folder}"; name="$MODEL" ;;
   esac
   sim_t="${SIM_TIME:-$sim_t}"
@@ -532,6 +536,182 @@ heldout)
   echo "  report   $rid (CPU, after all)  $REPORT_RUN/ps-heldout-report-$rid.out  ends ENERGY REPORT DONE"
   echo "  logs in each folder: ps-<model>-fetch (ends FETCH DONE), -measure (MEASURE DONE),"
   echo "  -heldout-simulate and -energaizer-simulate; plots and the zip in each folder's compare_out_*"
+  ;;
+
+freq)
+  # Clock sweep: does the simulator hold at clocks other than 900 MHz (EnergAIzer's tables), and
+  # must it be refitted at each? Everything is submitted at once; Slurm runs it in parallel as far
+  # as the dependencies allow. Folder runs/freq_<time>/. For each clock in FREQS (srun
+  # --gpu-freq=<MHz>,memory=1593) and once with no lock (UNLOCKED=1, tag "boost": the card's own
+  # clocks under its power cap):
+  #   bench     hpc/energy_bench.py at that clock (A100, ~75 min; none for boost)
+  #   measure   each of FREQ_MODELS at that clock, after its fetch (A100)
+  #   calibrate the kernel-time correction from that clock's runs (CPU, after its measures)
+  #   fit       energy_fit.py on that clock's bench (CPU): freq_card.csv, freq_loo_<model>.csv
+  #   simulate  every run three ways (CPU):
+  #             frozen  the 900 MHz calibration (CAL_DIR) and card model (ENERGY_CARD) as they are
+  #             recal   that clock's own calibrate and fit, the model left out (boost: the highest
+  #                     clock's)
+  #             rule    the same, predicted from the OTHER clocks only (hpc/freq_rule.py, after every
+  #                     calibrate and fit; RULE=0: none)
+  #   report    hpc/freq_report.py after all of them: error against the clock, per variant and phase
+  # The clock check is off: the report shows the clock each run really ran at (FREQ_CLOCK_CHECK=1
+  # stops a run whose clock under load is not the one asked for). PRIVATE_TEMPLATES=1: jobs of the
+  # same model run at once, so each process writes its templates into its own folder.
+  unset ENERGY_MODEL KERNEL_TIME_FACTORS REAL_KERNEL_TIMES BENCH_ARGS FIT_PREFIX
+  FREQS="${FREQS:-705,900,1005,1110,1215,1320,1410}"
+  FREQ_MODELS="${FREQ_MODELS:-Qwen/Qwen3-8B,microsoft/phi-4,01-ai/Yi-1.5-34B}"
+  export PRIVATE_TEMPLATES=1                     # through ALL to every job
+  pick_cal_dir
+  if [ -z "${ENERGY_CARD:-}" ]; then
+    for f in "$RUNS_DIR"/energy-refit_*/fit/energycurve_card.csv; do
+      if [ -f "$f" ]; then ENERGY_CARD="$f"; fi
+    done
+  fi
+  if [ -z "${ENERGY_CARD:-}" ] || [ ! -f "$ENERGY_CARD" ]; then
+    echo "no frozen card model (runs/energy-refit_*/fit/energycurve_card.csv): run energy-refit, or set ENERGY_CARD"
+    exit 1
+  fi
+  ENERGY_CARD="$(cd "$(dirname "$ENERGY_CARD")" && pwd)/$(basename "$ENERGY_CARD")"
+  ncc=1
+  if [ "${FREQ_CLOCK_CHECK:-0}" = 1 ]; then ncc=0; fi
+  clocks=(); maxf=0
+  IFS=',' read -ra fl <<< "$FREQS"
+  for f in "${fl[@]}"; do
+    f="$(echo "$f" | tr -d '[:space:]')"
+    if [ -z "$f" ]; then continue; fi
+    case "$f" in *[!0-9]*) echo "FREQS: '$f' is not a clock in MHz"; exit 1 ;; esac
+    clocks+=("$f")
+    if [ "$f" -gt "$maxf" ]; then maxf="$f"; fi
+  done
+  ids=(); slugs=()
+  IFS=',' read -ra ml <<< "$FREQ_MODELS"
+  for id in "${ml[@]}"; do
+    id="$(echo "$id" | tr -d '[:space:]')"
+    if [ -z "$id" ]; then continue; fi
+    ids+=("$id"); slugs+=("$(basename "$id" | tr '[:upper:]' '[:lower:]')")
+  done
+  if [ "${#clocks[@]}" -lt 2 ] || [ "${#ids[@]}" -lt 2 ]; then
+    echo "need two clocks or more (FREQS) and two models or more (FREQ_MODELS): calibrate leaves one out"
+    exit 1
+  fi
+  SW="$RUNS_DIR/freq_$stamp"; mkdir -p "$SW/runs"
+  man="$SW/manifest.csv"
+  echo "tag,mhz,model,run_dir,variant,factors,energy" > "$man"
+  bench_models=" qwen3-14b qwen3-32b olmo-2-1124-7b olmo-2-1124-13b phi-4 "  # energy_fit's LOO files
+  meas_t="${MEAS_TIME:-01:15:00}"
+  declare -A cal_of fit_of mid_of
+  all=(); cf_jobs=(); fids=()
+  unlocked=""
+  if [ "${UNLOCKED:-1}" = 1 ]; then unlocked=" + no lock (boost)"; fi
+  echo "clock sweep: $SW"
+  echo "  clocks ${clocks[*]} MHz$unlocked; models ${ids[*]}"
+  echo "  frozen numbers: $CAL_DIR (time), $ENERGY_CARD (energy)"
+
+  for k in "${!ids[@]}"; do
+    fids+=("$(jobid "$(FETCH_MODELS="${ids[$k]}" sbatch --parsable \
+             --job-name="ps-freq-${slugs[$k]}-fetch" --time="${FETCH_TIME:-04:00:00}" \
+             --output="$SW/%x-%j.out" --export="$common" "$HERE/fetch.SBATCH")")")
+  done
+  all+=("${fids[@]}")
+  echo "  fetch ${fids[*]} (CPU; quick when the weights are already in HF_HOME)"
+
+  entries=()
+  for f in "${clocks[@]}"; do entries+=("f$f:$f:$f,memory=1593"); done
+  if [ -n "$unlocked" ]; then entries+=("boost:$maxf:none"); fi      # last: uses f$maxf's jobs
+  for e in "${entries[@]}"; do
+    IFS=':' read -r tag mhz gfreq <<< "$e"
+    ctag="$tag"
+    if [ "$tag" = boost ]; then ctag="f$maxf"; fi
+    tdir="$SW/$tag"; mkdir -p "$tdir"
+    mids=(); dirs=()
+    for k in "${!ids[@]}"; do
+      d="$SW/runs/${slugs[$k]}_$tag"; mkdir -p "$d"
+      # GPU_FREQ has a comma: it goes in through ALL, never inside --export
+      # shellcheck disable=SC2086
+      mid=$(jobid "$(GPU_FREQ="$gfreq" TARGET_MHZ="$mhz" NO_CLOCK_CHECK="$ncc" sbatch --parsable \
+             --job-name="ps-freq-${slugs[$k]}-$tag-measure" --time="$meas_t" --gres="$GPU_GRES" \
+             $EXTRA_SBATCH_ARGS --dependency="afterok:${fids[$k]}" --kill-on-invalid-dep=yes \
+             --output="$d/%x-%j.out" --export="$common,MODEL=qwen3,MODEL_ID=${ids[$k]},RUN_DIR=$d" \
+             "$HERE/measure.SBATCH")")
+      mids+=("$mid"); dirs+=("$d"); mid_of["$tag:${slugs[$k]}"]="$mid"; all+=("$mid")
+    done
+    if [ "$tag" != boost ]; then
+      mkdir -p "$tdir/cal" "$tdir/fit"
+      # shellcheck disable=SC2086
+      bid=$(jobid "$(GPU_FREQ="$gfreq" TARGET_MHZ="$mhz" NO_CLOCK_CHECK="$ncc" \
+             BENCH_ARGS="--max-min ${BENCH_MAX_MIN:-75}" sbatch --parsable \
+             --job-name="ps-freq-$tag-bench" --gres="$GPU_GRES" $EXTRA_SBATCH_ARGS \
+             --time="${BENCH_TIME:-01:30:00}" --output="$tdir/%x-%j.out" \
+             --export="$common,BENCH_DIR=$tdir/bench" "$HERE/energy_bench.SBATCH")")
+      cal=$(jobid "$(sbatch --parsable --job-name="ps-freq-$tag-calibrate" \
+             --dependency="afterany:$(IFS=:; echo "${mids[*]}")" --output="$tdir/%x-%j.out" \
+             --export="$common,CAL_DIR=$tdir/cal" "$HERE/calibrate.SBATCH" "${dirs[@]}")")
+      fit=$(jobid "$(sbatch --parsable --job-name="ps-freq-$tag-fit" \
+             --dependency="afterok:$bid,afterany:$cal" --kill-on-invalid-dep=yes \
+             --output="$tdir/%x-%j.out" \
+             --export="$common,BENCH_DIR=$tdir/bench,FIT_DIR=$tdir/fit,CAL_DIR=$tdir/cal,FIT_PREFIX=freq" \
+             "$HERE/energy_fit.SBATCH" "${dirs[@]}")")
+      cal_of["$tag"]="$cal"; fit_of["$tag"]="$fit"
+      all+=("$bid" "$cal" "$fit"); cf_jobs+=("$cal" "$fit")
+      echo "  $tag: bench $bid, measures ${mids[*]} (A100); calibrate $cal, fit $fit (CPU)"
+    else
+      echo "  boost: measures ${mids[*]} (A100, no clock lock); recal uses $ctag's calibrate and fit"
+    fi
+    sids=()
+    for k in "${!ids[@]}"; do
+      slug="${slugs[$k]}"; d="${dirs[$k]}"; mid="${mids[$k]}"
+      t="${SIM_TIME:-04:00:00}"
+      case "$slug" in *32b*|*33b*|*34b*) t="${SIM_TIME:-06:00:00}" ;; esac
+      ff="$CAL_DIR/card_factors.csv"
+      if [ -f "$CAL_DIR/loo_factors_$slug.csv" ]; then ff="$CAL_DIR/loo_factors_$slug.csv"; fi
+      fe="$ENERGY_CARD"
+      if [ -f "${ENERGY_CARD%_card.csv}_loo_$slug.csv" ]; then fe="${ENERGY_CARD%_card.csv}_loo_$slug.csv"; fi
+      rf="$SW/$ctag/cal/loo_factors_$slug.csv"
+      re="$SW/$ctag/fit/freq_card.csv"
+      case "$bench_models" in *" $slug "*) re="$SW/$ctag/fit/freq_loo_$slug.csv" ;; esac
+      echo "$tag,$mhz,$slug,$d,frozen,$ff,$fe" >> "$man"
+      echo "$tag,$mhz,$slug,$d,recal,$rf,$re" >> "$man"
+      sids+=("$(sim "ps-freq-$slug-$tag-frozen-simulate" "$d" "$t" "afterok:$mid" "$ff" "$fe")")
+      sids+=("$(sim "ps-freq-$slug-$tag-recal-simulate" "$d" "$t" \
+                "afterok:$mid,afterany:${cal_of[$ctag]}:${fit_of[$ctag]}" "$rf" "$re")")
+    done
+    all+=("${sids[@]}")
+    echo "      simulate (frozen, recal) ${sids[*]} (CPU)"
+  done
+
+  rule=""
+  if [ "${RULE:-1}" = 1 ]; then
+    for f in "${clocks[@]}"; do
+      for k in "${!ids[@]}"; do
+        slug="${slugs[$k]}"; rdir="$SW/rule/f$f"
+        re="$rdir/fit/rule_card.csv"
+        case "$bench_models" in *" $slug "*) re="$rdir/fit/rule_loo_$slug.csv" ;; esac
+        echo "f$f,$f,$slug,$SW/runs/${slug}_f$f,rule,$rdir/rule_factors_$slug.csv,$re" >> "$man"
+      done
+    done
+    rule=$(jobid "$(sbatch --parsable --job-name=ps-freq-rule --time=04:00:00 \
+           --dependency="afterany:$(IFS=:; echo "${cf_jobs[*]}")" --output="$SW/%x-%j.out" \
+           --export="$common,SWEEP_DIR=$SW" "$HERE/freq.SBATCH" freq_rule.py)")
+    all+=("$rule"); sids=()
+    while IFS=, read -r -u 3 tag mhz slug d variant rf re; do    # fd 3: sbatch keeps stdin
+      if [ "$variant" != rule ]; then continue; fi
+      t="${SIM_TIME:-04:00:00}"
+      case "$slug" in *32b*|*33b*|*34b*) t="${SIM_TIME:-06:00:00}" ;; esac
+      sids+=("$(sim "ps-freq-$slug-$tag-rule-simulate" "$d" "$t" \
+                "afterok:${mid_of[$tag:$slug]},afterany:$rule" "$rf" "$re")")
+    done 3< "$man"
+    all+=("${sids[@]}")
+    echo "  rule $rule (CPU, after every calibrate and fit), then simulate (rule) ${sids[*]} (CPU)"
+  fi
+
+  rid=$(jobid "$(sbatch --parsable --job-name=ps-freq-report \
+         --dependency="afterany:$(IFS=:; echo "${all[*]}")" --output="$SW/%x-%j.out" \
+         --export="$common,SWEEP_DIR=$SW" "$HERE/freq.SBATCH" freq_report.py)")
+  echo "  report $rid (CPU, after all)  $SW/ps-freq-report-$rid.out  ends FREQ REPORT DONE"
+  echo "  $(( ${#all[@]} + 1 )) jobs in all; manifest $man"
+  echo "  logs: $SW/<clock>/ps-freq-<clock>-{bench,calibrate,fit}-<id>.out, each run's folder"
+  echo "  $SW/runs/<model>_<clock>/ (measure, simulate), $SW/ps-freq-rule-<id>.out (ends FREQ RULE DONE)"
   ;;
 esac
 echo "watch: squeue -u \$USER     follow a log: tail -f <log>"

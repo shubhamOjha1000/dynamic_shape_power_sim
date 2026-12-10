@@ -24,7 +24,10 @@ if [ "${NO_CLOCK_CHECK:-0}" = 1 ]; then ARGS+=(--no-clock-check); fi
 if [ -n "${CONDITIONS:-}" ]; then ARGS+=(--conditions "$CONDITIONS"); fi
 
 # --gpu-freq applies to this srun step: Torch refuses nvidia-smi -lgc, Slurm can set it.
-srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" --gpu-freq="${GPU_FREQ},verbose" \
+# GPU_FREQ=none (run.sh freq, "boost"): no lock, the card's own clocks under its power cap.
+FREQ_ARGS=(--gpu-freq="${GPU_FREQ},verbose")
+if [ "$GPU_FREQ" = none ]; then FREQ_ARGS=(); fi
+srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" ${FREQ_ARGS[@]+"${FREQ_ARGS[@]}"} \
   "$SING" exec --nv --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
     source /ext3/env.sh
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg PYTHONNOUSERSITE=1

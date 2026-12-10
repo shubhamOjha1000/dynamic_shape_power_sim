@@ -308,6 +308,11 @@ def main():
     runs = [os.path.abspath(d) for d in a.run_dirs] or newest_runs(a.runs_dir)
     for d in runs:
         print(' ', d)
+    # run.sh freq starts this once the measures have ended, whatever their result
+    missing = [d for d in runs if not os.path.isfile(os.path.join(d, pc.MEASURE_FILE))]
+    for d in missing:
+        print(f'  no {pc.MEASURE_FILE} in {d} (its measure job failed): left out')
+    runs = [d for d in runs if d not in missing]
     if len(runs) < 2:
         raise SystemExit('need at least two finished LLM runs for the leave-one-out check')
     os.makedirs(a.out, exist_ok=True)

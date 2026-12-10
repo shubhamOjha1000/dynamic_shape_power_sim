@@ -54,7 +54,9 @@ SETTINGS = dict(
                  ('decode @128', 'decode', 1, 128), ('decode @1000', 'decode', 1, 1000)],
     LOOP_S=15.0,        # seconds of back-to-back passes per shape (section 6)
     CHECK=[('prefill 512', 'prefill', 512, 0), ('decode @512', 'decode', 1, 512)],  # section 5
-    TARGET_MHZ=900,     # the clock EnergAIzer's tables were measured at
+    # The clock the run is locked at (srun --gpu-freq). 900 = EnergAIzer's tables; run.sh freq
+    # sets TARGET_MHZ (and GPU_FREQ) for the clock sweep.
+    TARGET_MHZ=int(os.environ.get('TARGET_MHZ') or 900),
     PLOT_DT_S=1.0,      # window for the plots and the comparison
     MAX_RUN_S=600,      # safety stop for one real run
 )
@@ -68,11 +70,26 @@ EXTRA_OP = {'embed_lookup': 'aten::index_select', 'arange_q': 'aten::arange',
             'merge_heads_copy': 'aten::copy_', 'repeat_kv': 'aten::copy_'}
 
 
+_TEMPLATE_ROOT = []
+
+
+def template_dir(name):
+    """Where a model's kernel templates are written, then read: templates/<name> in the repo,
+    or with PRIVATE_TEMPLATES=1 (run.sh freq) a folder of this process's own under $TMPDIR, so
+    that jobs of the same model running at once never rewrite a file another one is reading."""
+    if os.environ.get('PRIVATE_TEMPLATES') != '1':
+        return f'templates/{name}'
+    if not _TEMPLATE_ROOT:
+        import tempfile
+        _TEMPLATE_ROOT.append(tempfile.mkdtemp(prefix='ps_templates_'))
+    return os.path.join(_TEMPLATE_ROOT[0], name)
+
+
 def llm_templates(shape, extras_on):
     """(rewriter, extras, template op labels) for one LLM shape, templates under templates/."""
     from dynshape import ShapeRewriter, write_llama_templates, llama_extras
     from dynshape.llama import ANCHORS, llama_template_labeled
-    tdir = f'templates/{shape.name}'
+    tdir = template_dir(shape.name)
     write_llama_templates(shape, tdir)
     rw = ShapeRewriter.from_dir(tdir, model=shape.name, b0=ANCHORS[0][0], s0=ANCHORS[0][1])
     xs = llama_extras(shape) if extras_on else None
@@ -297,7 +314,7 @@ def simulate(args):
 
     # ---- section 4: EnergAIzer, and the model's templates
     pc.banner(f"EnergAIzer, and the {settings['MODEL_ID']} templates ({SHAPE.family} layout)")
-    TDIR = f'templates/{SHAPE.name}'
+    TDIR = template_dir(SHAPE.name)
     write_llama_templates(SHAPE, TDIR)
     rw = ShapeRewriter.from_dir(TDIR, model=SHAPE.name, b0=ANCHORS[0][0], s0=ANCHORS[0][1])
     XS = llama_extras(SHAPE) if settings['EXTRAS'] else None
